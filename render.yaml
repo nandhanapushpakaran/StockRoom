@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: stockroom-api-staging
+    runtime: node
+    rootDir: api
+    branch: main
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
