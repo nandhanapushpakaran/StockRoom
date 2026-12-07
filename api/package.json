@@ -9,17 +9,24 @@
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "tsc -p tsconfig.json",
+    "build": "node scripts/prisma-generate.mjs && tsc -p tsconfig.json",
     "start": "node dist/server.js",
-    "test": "vitest run"
+    "worker": "tsx src/worker.ts",
+    "import:stock": "tsx src/scripts/import-stock.ts",
+    "test": "node scripts/prisma-generate.mjs && vitest run"
   },
   "dependencies": {
-    "express": "^4.22.3"
+    "@prisma/client": "^6.19.3",
+    "bullmq": "^6.7.13",
+    "express": "^4.22.3",
+    "ioredis": "^6.1.1",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@types/express": "^4.17.25",
     "@types/node": "^22.20.7",
     "@types/supertest": "^7.2.1",
+    "prisma": "^6.19.3",
     "supertest": "^7.3.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",

@@ -13,6 +13,8 @@ jobs:
     defaults:
       run:
         working-directory: api
+    env:
+      DATABASE_URL: postgresql://stockroom:stockroom@localhost:5432/stockroom?schema=public
     steps:
       - uses: actions/checkout@v4
 

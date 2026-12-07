@@ -9,6 +9,11 @@ node_modules/
 # Build output
 dist/
 
+# Client data is confidential and the repository is public.
+# Copy KASHVI_STOCK_DUMP_18NOV.xlsx into api/data/ from the Team Workspace.
+api/data/*.xlsx
+api/data/reports/
+
 # Logs / OS
 *.log
 .DS_Store

@@ -1,5 +1,6 @@
 import express, { NextFunction, Request, Response } from "express";
 import healthRouter from "./modules/health/health.router";
+import importsRouter from "./modules/imports/imports.router";
 
 export function createApp() {
   const app = express();
@@ -8,6 +9,7 @@ export function createApp() {
   app.use(express.json());
 
   app.use("/api/v1/health", healthRouter);
+  app.use("/api/v1/imports", importsRouter);
 
   // 404 for unknown routes
   app.use((_req: Request, res: Response) => {
