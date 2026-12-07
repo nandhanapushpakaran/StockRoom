@@ -1,0 +1,198 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Kashvi is the first company. Later companies share this database
+/// and must never see each other's rows.
+model Company {
+  id        String   @id @default(cuid())
+  name      String
+  code      String   @unique
+  createdAt DateTime @default(now()) @map("created_at")
+
+  sites     Site[]
+  locations Location[]
+  staff     Staff[]
+  items     Item[]
+  movements Movement[]
+  imports   ImportBatch[]
+
+  @@map("companies")
+}
+
+enum SiteType {
+  STORE
+  WAREHOUSE
+  TAILOR
+}
+
+model Site {
+  id        String   @id @default(cuid())
+  companyId String   @map("company_id")
+  company   Company  @relation(fields: [companyId], references: [id])
+  code      String
+  name      String
+  type      SiteType
+  isOutlet  Boolean  @default(false) @map("is_outlet")
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  locations Location[]
+  staff     Staff[]
+
+  @@unique([companyId, code])
+  @@map("sites")
+}
+
+model Location {
+  id        String   @id @default(cuid())
+  companyId String   @map("company_id")
+  company   Company  @relation(fields: [companyId], references: [id])
+  siteId    String   @map("site_id")
+  site      Site     @relation(fields: [siteId], references: [id])
+  code      String
+  name      String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  movementsFrom Movement[] @relation("MovementFrom")
+  movementsTo   Movement[] @relation("MovementTo")
+
+  @@unique([companyId, siteId, code])
+  @@map("locations")
+}
+
+/// Design roles kept small for Phase 1. The six BRD roles
+/// (administrator, godown, merchandiser, store manager, staff, viewer)
+/// map onto these until login is built.
+enum StaffRole {
+  ADMIN
+  MANAGER
+  STAFF
+}
+
+model Staff {
+  id        String    @id @default(cuid())
+  companyId String    @map("company_id")
+  company   Company   @relation(fields: [companyId], references: [id])
+  siteId    String?   @map("site_id")
+  site      Site?     @relation(fields: [siteId], references: [id])
+  name      String
+  email     String    @unique
+  role      StaffRole
+  active    Boolean   @default(true)
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  movements Movement[]
+
+  @@index([companyId])
+  @@map("staff")
+}
+
+/// One SKU is one style, one colour and one size.
+/// sku_code is unique inside a company, not across companies.
+model Item {
+  id             String    @id @default(cuid())
+  companyId      String    @map("company_id")
+  company        Company   @relation(fields: [companyId], references: [id])
+  skuCode        String    @map("sku_code")
+  styleCode      String    @map("style_code")
+  styleName      String    @map("style_name")
+  colour         String
+  size           String
+  season         String?
+  supplierName   String?   @map("supplier_name")
+  mrpRupees      Int?      @map("mrp_rupees")
+  firstReceiptOn DateTime? @map("first_receipt_on") @db.Date
+  isSet          Boolean   @default(false) @map("is_set")
+  setRatioJson   Json?     @map("set_ratio_json")
+  active         Boolean   @default(true)
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  movements Movement[]
+
+  @@unique([companyId, skuCode])
+  @@index([companyId, styleCode, colour])
+  @@map("items")
+}
+
+enum MovementType {
+  OPENING
+  RECEIPT
+  TRANSFER_DISPATCH
+  TRANSFER_RECEIVE
+  ADJUSTMENT
+  HOLD_PLACED
+  HOLD_RELEASED
+  SOLD
+  SET_UNPACK
+}
+
+/// Append-only ledger. Available stock is the sum of quantity_delta
+/// for locations that are not hold or tailor. Rows are never updated.
+model Movement {
+  id             String       @id @default(cuid())
+  companyId      String       @map("company_id")
+  company        Company      @relation(fields: [companyId], references: [id])
+  itemId         String       @map("item_id")
+  item           Item         @relation(fields: [itemId], references: [id])
+  fromLocationId String?      @map("from_location_id")
+  fromLocation   Location?    @relation("MovementFrom", fields: [fromLocationId], references: [id])
+  toLocationId   String?      @map("to_location_id")
+  toLocation     Location?    @relation("MovementTo", fields: [toLocationId], references: [id])
+  movementType   MovementType @map("movement_type")
+  quantityDelta  Int          @map("quantity_delta")
+  sourceKey      String       @map("source_key")
+  reason         String?
+  actorStaffId   String       @map("actor_staff_id")
+  actor          Staff        @relation(fields: [actorStaffId], references: [id])
+  occurredAt     DateTime     @map("occurred_at")
+
+  @@unique([companyId, sourceKey])
+  @@index([companyId, itemId])
+  @@map("movements")
+}
+
+enum ImportLineOutcome {
+  LOADED
+  CORRECTED
+  SKIPPED
+}
+
+model ImportBatch {
+  id            String   @id @default(cuid())
+  companyId     String   @map("company_id")
+  company       Company  @relation(fields: [companyId], references: [id])
+  fileName      String   @map("file_name")
+  fileDigest    String   @map("file_digest")
+  totalRows     Int      @map("total_rows")
+  loadedRows    Int      @map("loaded_rows")
+  correctedRows Int      @map("corrected_rows")
+  skippedRows   Int      @map("skipped_rows")
+  openingPieces Int      @map("opening_pieces")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  lines ImportLine[]
+
+  @@unique([companyId, fileDigest])
+  @@map("import_batches")
+}
+
+model ImportLine {
+  id          String            @id @default(cuid())
+  batchId     String            @map("batch_id")
+  batch       ImportBatch       @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  lineNumber  Int               @map("line_number")
+  outcome     ImportLineOutcome
+  rawStyle    String            @map("raw_style")
+  skuCode     String?           @map("sku_code")
+  corrections Json
+  reason      String?
+
+  @@unique([batchId, lineNumber])
+  @@map("import_lines")
+}
