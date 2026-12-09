@@ -1,7 +1,48 @@
 ﻿import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import { prisma } from "../src/lib/prisma";
+
+const hasDatabase = Boolean(process.env.DATABASE_URL);
+
+interface MockMovement {
+  id: string;
+  item: string;
+  site: string;
+  quantity: number;
+  actor: string;
+  createdAt: Date;
+}
+
+const mockStore: MockMovement[] = [];
+
+if (!hasDatabase) {
+  vi.spyOn(prisma.movement, "create").mockImplementation((async ({ data }: { data: Omit<MockMovement, "id" | "createdAt"> }) => {
+    const record: MockMovement = {
+      id: `mock-${mockStore.length + 1}`,
+      item: data.item,
+      site: data.site,
+      quantity: data.quantity,
+      actor: data.actor,
+      createdAt: new Date(),
+    };
+    mockStore.push(record);
+    return record;
+  }) as never);
+
+  vi.spyOn(prisma.movement, "aggregate").mockImplementation((async ({ where }: { where: { item: string; site: string } }) => {
+    const sum = mockStore
+      .filter((m) => m.item === where.item && m.site === where.site)
+      .reduce((acc, m) => acc + m.quantity, 0);
+    return { _sum: { quantity: sum } };
+  }) as never);
+
+  vi.spyOn(prisma.movement, "findMany").mockImplementation((async ({ where }: { where?: { item?: string; site?: string } }) => {
+    return mockStore
+      .filter((m) => (!where?.item || m.item === where.item) && (!where?.site || m.site === where.site))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  }) as never);
+}
 
 const app = createApp();
 const testItem = `TEST-ITEM-${Date.now()}`;
@@ -9,12 +50,22 @@ const testSite = "SITE-A";
 
 describe("Stock Movement Ledger API (/api/v1/movements)", () => {
   beforeAll(async () => {
-    await prisma.movement.deleteMany({ where: { item: testItem } });
+    if (hasDatabase) {
+      await prisma.movement.deleteMany({ where: { item: testItem } });
+    }
+  });
+
+  beforeEach(() => {
+    if (!hasDatabase) {
+      mockStore.length = 0;
+    }
   });
 
   afterAll(async () => {
-    await prisma.movement.deleteMany({ where: { item: testItem } });
-    await prisma.$disconnect();
+    if (hasDatabase) {
+      await prisma.movement.deleteMany({ where: { item: testItem } });
+      await prisma.$disconnect();
+    }
   });
 
   it("appends movements and sums stock-on-hand accurately", async () => {
