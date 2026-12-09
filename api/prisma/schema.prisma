@@ -1,0 +1,68 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Company {
+  id        String     @id @default(cuid())
+  name      String
+  code      String     @unique
+  createdAt DateTime   @default(now())
+  items     Item[]
+
+  holds     Hold[]
+}
+
+model Item {
+  id        String   @id @default(cuid())
+  companyId String
+  skuCode   String
+  styleCode String
+  colour    String
+  size      String
+  isSet     Boolean  @default(false)
+  setRatio  Json?
+  createdAt DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, skuCode])
+  @@index([companyId, styleCode])
+}
+
+model Hold {
+  id         String    @id @default(cuid())
+  companyId  String
+  item       String
+  site       String
+  holdType   String
+  quantity   Int
+  status     String    @default("ACTIVE")
+  reference  String
+  actor      String
+  createdAt  DateTime  @default(now())
+  resolvedAt DateTime?
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, item, site, status])
+}
+
+model Movement {
+  id           String   @id @default(cuid())
+  companyId    String   @default("default-company")
+  item         String
+  site         String
+  quantity     Int
+  movementType String   @default("ADJUSTMENT")
+  reference    String?
+  actor        String
+  createdAt    DateTime @default(now())
+
+  @@index([companyId, item, site])
+  @@index([item, site])
+}

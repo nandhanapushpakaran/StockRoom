@@ -1,23 +1,21 @@
-import express, { NextFunction, Request, Response } from "express";
+﻿import express, { NextFunction, Request, Response } from "express";
+import cors from "cors";
 import healthRouter from "./modules/health/health.router";
+import movementsRouter from "./modules/movements/movements.router";
+import { tenantRouter } from "./modules/tenant/tenant.router";
 
 export function createApp() {
   const app = express();
 
-  app.disable("x-powered-by");
+  app.use(cors());
   app.use(express.json());
 
   app.use("/api/v1/health", healthRouter);
+  app.use("/api/v1/movements", movementsRouter);
+  app.use("/api/v1/tenant", tenantRouter);
 
-  // 404 for unknown routes
-  app.use((_req: Request, res: Response) => {
-    res.status(404).json({ error: "Not Found" });
-  });
-
-  // Central error handler – never leak internal details or secrets
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    console.error("Unhandled error:", err instanceof Error ? err.message : err);
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    console.error(err);
     res.status(500).json({ error: "Internal Server Error" });
   });
 
