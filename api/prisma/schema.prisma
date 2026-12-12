@@ -8,13 +8,16 @@ datasource db {
 }
 
 model Company {
-  id        String     @id @default(cuid())
+  id        String   @id @default(cuid())
   name      String
-  code      String     @unique
-  createdAt DateTime   @default(now())
-  items     Item[]
+  code      String   @unique
+  createdAt DateTime @default(now())
 
-  holds     Hold[]
+  items      Item[]
+  holds      Hold[]
+  sites      Site[]
+  locations  Location[]
+  staffRoles StaffRole[]
 }
 
 model Item {
@@ -28,10 +31,69 @@ model Item {
   setRatio  Json?
   createdAt DateTime @default(now())
 
-  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company  Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  variants ItemVariant[]
 
   @@unique([companyId, skuCode])
+  @@unique([companyId, id])
   @@index([companyId, styleCode])
+}
+
+model ItemVariant {
+  id        String   @id @default(cuid())
+  companyId String
+  itemId    String
+  colour    String
+  size      String
+  createdAt DateTime @default(now())
+
+  item Item @relation(fields: [companyId, itemId], references: [companyId, id], onDelete: Cascade)
+
+  @@unique([itemId, colour, size])
+  @@index([companyId, itemId])
+}
+
+model Site {
+  id        String   @id @default(cuid())
+  companyId String
+  code      String
+  name      String
+  createdAt DateTime @default(now())
+
+  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  locations Location[]
+
+  @@unique([companyId, code])
+  @@unique([companyId, id])
+  @@index([companyId])
+}
+
+model Location {
+  id        String   @id @default(cuid())
+  companyId String
+  siteId    String
+  code      String
+  name      String
+  createdAt DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  site    Site    @relation(fields: [companyId, siteId], references: [companyId, id], onDelete: Cascade)
+
+  @@unique([siteId, code])
+  @@index([companyId, siteId])
+}
+
+model StaffRole {
+  id          String   @id @default(cuid())
+  companyId   String
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, name])
+  @@index([companyId])
 }
 
 model Hold {
