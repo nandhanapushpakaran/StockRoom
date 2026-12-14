@@ -108,6 +108,75 @@ transfersRouter.post("/:id/dispatch", async (req: TenantRequest, res: Response, 
   }
 });
 
+transfersRouter.post("/:id/receive", async (req: TenantRequest, res: Response, next) => {
+  const companyId = req.tenant!.companyId;
+  const actor = req.tenant!.actor;
+  const requested = req.body?.quantity;
+
+  if (requested !== undefined && (typeof requested !== "number" || !Number.isInteger(requested) || requested <= 0)) {
+    return res.status(400).json({ error: "quantity must be a positive integer when provided" });
+  }
+
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const transfer = await tx.transfer.findFirst({ where: { id: req.params.id, companyId } });
+      if (!transfer) {
+        throw new TransferError(404, "Transfer not found");
+      }
+      if (transfer.status === "RECEIVED") {
+        throw new TransferError(409, `Transfer ${transfer.reference} has already been received`);
+      }
+      if (transfer.status !== "DISPATCHED") {
+        throw new TransferError(400, `Cannot receive a transfer in status ${transfer.status}; it must be DISPATCHED first`);
+      }
+
+      // Initial implementation: transfers are received in full.
+      const quantity = requested ?? transfer.quantity;
+      if (quantity > transfer.quantity) {
+        throw new TransferError(400, `Received quantity ${quantity} exceeds dispatched quantity ${transfer.quantity}`);
+      }
+      if (quantity !== transfer.quantity) {
+        throw new TransferError(400, `Partial receipts are not supported; expected quantity ${transfer.quantity}`);
+      }
+
+      const now = new Date();
+      await tx.movement.create({
+        data: {
+          companyId,
+          item: transfer.item,
+          site: IN_TRANSIT_SITE,
+          quantity: -quantity,
+          movementType: "TRANSFER_RECEIPT",
+          reference: transfer.reference,
+          actor,
+        },
+      });
+      await tx.movement.create({
+        data: {
+          companyId,
+          item: transfer.item,
+          site: transfer.toSite,
+          quantity,
+          movementType: "TRANSFER_RECEIPT",
+          reference: transfer.reference,
+          actor,
+        },
+      });
+
+      await tx.transfer.updateMany({
+        where: { id: transfer.id, companyId },
+        data: { status: "RECEIVED", receivedAt: now },
+      });
+
+      return { ...transfer, status: "RECEIVED" as const, receivedAt: now };
+    });
+
+    return res.status(200).json(result);
+  } catch (err) {
+    return handleTransferError(err, res, next);
+  }
+});
+
 transfersRouter.post("/", async (req: TenantRequest, res: Response, next) => {
   try {
     const companyId = req.tenant!.companyId;

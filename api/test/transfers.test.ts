@@ -205,3 +205,71 @@ describe("Two-step stock transfers – dispatch", () => {
     expect(await stock(item, "IN_TRANSIT")).toBe(10);
   });
 });
+
+async function dispatched(item: string, quantity = 10) {
+  await seedStock(item, "SITE-A", quantity);
+  const created = await createTransfer(item, quantity);
+  const res = await request(app).post(`/api/v1/transfers/${created.body.id}/dispatch`).set(headers);
+  expect(res.status).toBe(200);
+  return created.body.id as string;
+}
+
+describe("Two-step stock transfers – receipt", () => {
+  it("AC1: receipt after dispatch moves stock from in-transit to destination by the same quantity", async () => {
+    const item = newItem();
+    const id = await dispatched(item, 10);
+    const inTransitBefore = await stock(item, "IN_TRANSIT");
+    const destBefore = await stock(item, "SITE-B");
+
+    const res = await request(app).post(`/api/v1/transfers/${id}/receive`).set(headers);
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe("RECEIVED");
+    expect(res.body.receivedAt).toBeTruthy();
+
+    const inTransitAfter = await stock(item, "IN_TRANSIT");
+    const destAfter = await stock(item, "SITE-B");
+    expect(inTransitBefore - inTransitAfter).toBe(10);
+    expect(destAfter - destBefore).toBe(10);
+    expect(await stock(item, "SITE-A")).toBe(0);
+    expect(inTransitAfter).toBe(0);
+    expect(destAfter).toBe(10);
+  });
+
+  it("AC2: receiving a draft (never dispatched) transfer is rejected by the API", async () => {
+    const item = newItem();
+    await seedStock(item, "SITE-A", 10);
+    const created = await createTransfer(item, 10);
+
+    const res = await request(app).post(`/api/v1/transfers/${created.body.id}/receive`).set(headers);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/must be DISPATCHED/);
+    expect(await stock(item, "SITE-A")).toBe(10);
+    expect(await stock(item, "SITE-B")).toBe(0);
+    expect(await stock(item, "IN_TRANSIT")).toBe(0);
+  });
+
+  it("receiving an already received transfer is rejected without new movements", async () => {
+    const item = newItem();
+    const id = await dispatched(item, 10);
+    expect((await request(app).post(`/api/v1/transfers/${id}/receive`).set(headers)).status).toBe(200);
+
+    const again = await request(app).post(`/api/v1/transfers/${id}/receive`).set(headers);
+    expect(again.status).toBe(409);
+    expect(await stock(item, "SITE-B")).toBe(10);
+    expect(await stock(item, "IN_TRANSIT")).toBe(0);
+  });
+
+  it("rejects a receipt quantity that exceeds the dispatched quantity", async () => {
+    const item = newItem();
+    const id = await dispatched(item, 10);
+    const res = await request(app).post(`/api/v1/transfers/${id}/receive`).set(headers).send({ quantity: 11 });
+    expect(res.status).toBe(400);
+    expect(await stock(item, "IN_TRANSIT")).toBe(10);
+    expect(await stock(item, "SITE-B")).toBe(0);
+  });
+
+  it("returns 404 when receiving an unknown transfer", async () => {
+    const res = await request(app).post("/api/v1/transfers/does-not-exist/receive").set(headers);
+    expect(res.status).toBe(404);
+  });
+});
