@@ -273,3 +273,67 @@ describe("Two-step stock transfers – receipt", () => {
     expect(res.status).toBe(404);
   });
 });
+
+describe("Two-step stock transfers – stock in transit", () => {
+  async function inTransitView(item: string) {
+    const res = await request(app).get("/api/v1/transfers/in-transit").set(headers);
+    expect(res.status).toBe(200);
+    return {
+      body: res.body,
+      balance: res.body.balances.find((b: Row) => b.item === item)?.inTransit ?? 0,
+      transfer: res.body.transfers.find((t: Row) => t.item === item),
+    };
+  }
+
+  it("AC3: in-transit stock is visible through the API only while dispatched", async () => {
+    const item = newItem();
+    await seedStock(item, "SITE-A", 10);
+    const created = await createTransfer(item, 10);
+
+    let view = await inTransitView(item);
+    expect(view.balance).toBe(0);
+    expect(view.transfer).toBeUndefined();
+
+    await request(app).post(`/api/v1/transfers/${created.body.id}/dispatch`).set(headers);
+    view = await inTransitView(item);
+    expect(view.balance).toBe(10);
+    expect(view.transfer).toMatchObject({ id: created.body.id, status: "DISPATCHED", fromSite: "SITE-A", toSite: "SITE-B", quantity: 10 });
+    expect(view.body.totalInTransit).toBeGreaterThanOrEqual(10);
+
+    await request(app).post(`/api/v1/transfers/${created.body.id}/receive`).set(headers);
+    view = await inTransitView(item);
+    expect(view.balance).toBe(0);
+    expect(view.transfer).toBeUndefined();
+  });
+
+  it("total quantity across source, in-transit and destination is conserved at every stage", async () => {
+    const item = newItem();
+    await seedStock(item, "SITE-A", 10);
+    const total = async () =>
+      (await stock(item, "SITE-A")) + (await stock(item, "IN_TRANSIT")) + (await stock(item, "SITE-B"));
+
+    const created = await createTransfer(item, 10);
+    expect([await stock(item, "SITE-A"), await stock(item, "IN_TRANSIT"), await stock(item, "SITE-B")]).toEqual([10, 0, 0]);
+    expect(await total()).toBe(10);
+
+    await request(app).post(`/api/v1/transfers/${created.body.id}/dispatch`).set(headers);
+    expect([await stock(item, "SITE-A"), await stock(item, "IN_TRANSIT"), await stock(item, "SITE-B")]).toEqual([0, 10, 0]);
+    expect(await total()).toBe(10);
+
+    await request(app).post(`/api/v1/transfers/${created.body.id}/receive`).set(headers);
+    expect([await stock(item, "SITE-A"), await stock(item, "IN_TRANSIT"), await stock(item, "SITE-B")]).toEqual([0, 0, 10]);
+    expect(await total()).toBe(10);
+  });
+
+  it("in-transit view is scoped to the requesting company", async () => {
+    const item = newItem();
+    const id = await dispatched(item, 10);
+    expect(id).toBeTruthy();
+    const other = await request(app)
+      .get("/api/v1/transfers/in-transit")
+      .set({ "x-company-id": `other-${runId}` });
+    expect(other.status).toBe(200);
+    expect(other.body.balances.find((b: Row) => b.item === item)).toBeUndefined();
+    expect(other.body.transfers.find((t: Row) => t.item === item)).toBeUndefined();
+  });
+});

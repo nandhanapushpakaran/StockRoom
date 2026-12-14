@@ -238,6 +238,38 @@ transfersRouter.get("/", async (req: TenantRequest, res: Response, next) => {
   }
 });
 
+transfersRouter.get("/in-transit", async (req: TenantRequest, res: Response, next) => {
+  try {
+    const companyId = req.tenant!.companyId;
+
+    const transfers = await prisma.transfer.findMany({
+      where: { companyId, status: "DISPATCHED" },
+      orderBy: { dispatchedAt: "asc" },
+    });
+
+    // Balances come from the ledger (source of truth), not from the transfer rows.
+    const movements = await prisma.movement.findMany({
+      where: { companyId, site: IN_TRANSIT_SITE },
+    });
+    const byItem = new Map<string, number>();
+    for (const m of movements) {
+      byItem.set(m.item, (byItem.get(m.item) ?? 0) + m.quantity);
+    }
+    const balances = Array.from(byItem.entries())
+      .filter(([, qty]) => qty !== 0)
+      .map(([item, inTransit]) => ({ item, site: IN_TRANSIT_SITE, inTransit }));
+
+    return res.status(200).json({
+      companyId,
+      totalInTransit: balances.reduce((sum, b) => sum + b.inTransit, 0),
+      balances,
+      transfers,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 transfersRouter.get("/:id", async (req: TenantRequest, res: Response, next) => {
   try {
     const companyId = req.tenant!.companyId;
