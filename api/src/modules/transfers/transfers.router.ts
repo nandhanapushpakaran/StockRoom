@@ -1,6 +1,8 @@
 import { Response, Router } from "express";
+import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { requireTenant, TenantRequest } from "../../middleware/tenant";
+import { checkTransition, TransferStatusValue } from "./transfer-status";
 
 /**
  * Two-step stock transfers: DRAFT -> DISPATCHED -> RECEIVED.
@@ -32,6 +34,31 @@ function handleTransferError(err: unknown, res: Response, next: (err?: unknown) 
   return next(err);
 }
 
+function assertTransition(from: TransferStatusValue, to: TransferStatusValue, reference: string) {
+  const check = checkTransition(from, to);
+  if (!check.ok) {
+    throw new TransferError(check.status ?? 400, `${check.error} (transfer ${reference})`);
+  }
+}
+
+/**
+ * Compare-and-set status update. Only succeeds if the row is still in the
+ * expected status, so concurrent/duplicate requests cannot both apply the
+ * same step; the loser's transaction (including its ledger rows) rolls back.
+ */
+async function guardedStatusUpdate(
+  tx: Prisma.TransactionClient,
+  id: string,
+  companyId: string,
+  from: TransferStatusValue,
+  data: Prisma.TransferUpdateManyMutationInput,
+) {
+  const { count } = await tx.transfer.updateMany({ where: { id, companyId, status: from }, data });
+  if (count !== 1) {
+    throw new TransferError(409, "Transfer was modified by a concurrent request; no changes were applied");
+  }
+}
+
 transfersRouter.post("/:id/dispatch", async (req: TenantRequest, res: Response, next) => {
   const companyId = req.tenant!.companyId;
   const actor = req.tenant!.actor;
@@ -42,12 +69,7 @@ transfersRouter.post("/:id/dispatch", async (req: TenantRequest, res: Response, 
       if (!transfer) {
         throw new TransferError(404, "Transfer not found");
       }
-      if (transfer.status === "DISPATCHED" || transfer.status === "RECEIVED") {
-        throw new TransferError(409, `Transfer ${transfer.reference} has already been dispatched (status ${transfer.status})`);
-      }
-      if (transfer.status !== "DRAFT") {
-        throw new TransferError(400, `Cannot dispatch a transfer in status ${transfer.status}`);
-      }
+      assertTransition(transfer.status, "DISPATCHED", transfer.reference);
       if (!transfer.fromSite || !transfer.toSite || transfer.fromSite === transfer.toSite) {
         throw new TransferError(400, "Transfer has invalid source or destination location");
       }
@@ -94,10 +116,7 @@ transfersRouter.post("/:id/dispatch", async (req: TenantRequest, res: Response, 
         },
       });
 
-      await tx.transfer.updateMany({
-        where: { id: transfer.id, companyId },
-        data: { status: "DISPATCHED", dispatchedAt: now },
-      });
+      await guardedStatusUpdate(tx, transfer.id, companyId, "DRAFT", { status: "DISPATCHED", dispatchedAt: now });
 
       return { ...transfer, status: "DISPATCHED" as const, dispatchedAt: now };
     });
@@ -123,12 +142,7 @@ transfersRouter.post("/:id/receive", async (req: TenantRequest, res: Response, n
       if (!transfer) {
         throw new TransferError(404, "Transfer not found");
       }
-      if (transfer.status === "RECEIVED") {
-        throw new TransferError(409, `Transfer ${transfer.reference} has already been received`);
-      }
-      if (transfer.status !== "DISPATCHED") {
-        throw new TransferError(400, `Cannot receive a transfer in status ${transfer.status}; it must be DISPATCHED first`);
-      }
+      assertTransition(transfer.status, "RECEIVED", transfer.reference);
 
       // Initial implementation: transfers are received in full.
       const quantity = requested ?? transfer.quantity;
@@ -163,10 +177,7 @@ transfersRouter.post("/:id/receive", async (req: TenantRequest, res: Response, n
         },
       });
 
-      await tx.transfer.updateMany({
-        where: { id: transfer.id, companyId },
-        data: { status: "RECEIVED", receivedAt: now },
-      });
+      await guardedStatusUpdate(tx, transfer.id, companyId, "DISPATCHED", { status: "RECEIVED", receivedAt: now });
 
       return { ...transfer, status: "RECEIVED" as const, receivedAt: now };
     });
@@ -192,6 +203,9 @@ transfersRouter.post("/", async (req: TenantRequest, res: Response, next) => {
     if (fromSite.trim() === toSite.trim()) {
       return res.status(400).json({ error: "fromSite and toSite must be different" });
     }
+    if (fromSite.trim() === IN_TRANSIT_SITE || toSite.trim() === IN_TRANSIT_SITE) {
+      return res.status(400).json({ error: `${IN_TRANSIT_SITE} is reserved and cannot be a transfer location` });
+    }
     if (typeof quantity !== "number" || !Number.isInteger(quantity) || quantity <= 0) {
       return res.status(400).json({ error: "quantity must be a positive integer" });
     }
@@ -199,7 +213,9 @@ transfersRouter.post("/", async (req: TenantRequest, res: Response, next) => {
       return res.status(400).json({ error: "reference must be a non-empty string when provided" });
     }
 
-    const refCode = reference ? reference.trim() : `TRF-${Date.now()}`;
+    const refCode = reference
+      ? reference.trim()
+      : `TRF-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
 
     const existing = await prisma.transfer.findFirst({ where: { companyId, reference: refCode } });
     if (existing) {
@@ -282,3 +298,16 @@ transfersRouter.get("/:id", async (req: TenantRequest, res: Response, next) => {
     return next(err);
   }
 });
+
+// Transfers change state only through the dispatch/receive workflow.
+// Direct edits (e.g. returning a transfer to DRAFT) are rejected.
+function workflowOnly(_req: TenantRequest, res: Response) {
+  res.setHeader("Allow", "GET");
+  return res.status(405).json({
+    error: "Method Not Allowed: transfer status changes only via /dispatch and /receive (DRAFT -> DISPATCHED -> RECEIVED)",
+  });
+}
+
+transfersRouter.put("/:id", workflowOnly);
+transfersRouter.patch("/:id", workflowOnly);
+transfersRouter.delete("/:id", workflowOnly);

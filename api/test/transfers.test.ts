@@ -2,6 +2,7 @@ import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import { prisma } from "../src/lib/prisma";
+import { checkTransition } from "../src/modules/transfers/transfer-status";
 
 const hasDatabase = Boolean(process.env.DATABASE_URL);
 
@@ -335,5 +336,88 @@ describe("Two-step stock transfers – stock in transit", () => {
     expect(other.status).toBe(200);
     expect(other.body.balances.find((b: Row) => b.item === item)).toBeUndefined();
     expect(other.body.transfers.find((t: Row) => t.item === item)).toBeUndefined();
+  });
+});
+
+describe("Two-step stock transfers – state transition validation", () => {
+  it("allows only DRAFT -> DISPATCHED -> RECEIVED", () => {
+    expect(checkTransition("DRAFT", "DISPATCHED").ok).toBe(true);
+    expect(checkTransition("DISPATCHED", "RECEIVED").ok).toBe(true);
+
+    expect(checkTransition("DRAFT", "RECEIVED")).toMatchObject({ ok: false, status: 400 });
+    expect(checkTransition("RECEIVED", "DISPATCHED")).toMatchObject({ ok: false, status: 409 });
+    expect(checkTransition("RECEIVED", "RECEIVED")).toMatchObject({ ok: false, status: 409 });
+    expect(checkTransition("DISPATCHED", "DISPATCHED")).toMatchObject({ ok: false, status: 409 });
+    expect(checkTransition("DISPATCHED", "DRAFT")).toMatchObject({ ok: false, status: 400 });
+    expect(checkTransition("RECEIVED", "DRAFT")).toMatchObject({ ok: false, status: 400 });
+  });
+
+  it("rejects dispatching a received transfer", async () => {
+    const item = newItem();
+    const id = await dispatched(item, 10);
+    await request(app).post(`/api/v1/transfers/${id}/receive`).set(headers);
+    const res = await request(app).post(`/api/v1/transfers/${id}/dispatch`).set(headers);
+    expect(res.status).toBe(409);
+    expect(await stock(item, "SITE-B")).toBe(10);
+    expect(await stock(item, "IN_TRANSIT")).toBe(0);
+  });
+
+  it("rejects returning a dispatched or received transfer to DRAFT", async () => {
+    const item = newItem();
+    const id = await dispatched(item, 10);
+    const patch = await request(app).patch(`/api/v1/transfers/${id}`).set(headers).send({ status: "DRAFT" });
+    expect(patch.status).toBe(405);
+    expect((await request(app).get(`/api/v1/transfers/${id}`).set(headers)).body.status).toBe("DISPATCHED");
+
+    await request(app).post(`/api/v1/transfers/${id}/receive`).set(headers);
+    const put = await request(app).put(`/api/v1/transfers/${id}`).set(headers).send({ status: "DRAFT" });
+    expect(put.status).toBe(405);
+    expect((await request(app).get(`/api/v1/transfers/${id}`).set(headers)).body.status).toBe("RECEIVED");
+  });
+
+  it("rejects IN_TRANSIT as a user-specified transfer location", async () => {
+    const res = await createTransfer(newItem(), 5, "IN_TRANSIT", "SITE-B");
+    expect(res.status).toBe(400);
+  });
+
+  it("concurrent dispatch requests produce exactly one set of movements", async () => {
+    const item = newItem();
+    await seedStock(item, "SITE-A", 10);
+    const created = await createTransfer(item, 10);
+    const url = `/api/v1/transfers/${created.body.id}/dispatch`;
+
+    const results = await Promise.all([1, 2, 3].map(() => request(app).post(url).set(headers)));
+    const statuses = results.map((r) => r.status).sort();
+    expect(statuses).toEqual([200, 409, 409]);
+    expect(await stock(item, "SITE-A")).toBe(0);
+    expect(await stock(item, "IN_TRANSIT")).toBe(10);
+  });
+
+  it("concurrent receipt requests produce exactly one set of movements", async () => {
+    const item = newItem();
+    const id = await dispatched(item, 10);
+    const url = `/api/v1/transfers/${id}/receive`;
+
+    const results = await Promise.all([1, 2, 3].map(() => request(app).post(url).set(headers)));
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409, 409]);
+    expect(await stock(item, "IN_TRANSIT")).toBe(0);
+    expect(await stock(item, "SITE-B")).toBe(10);
+  });
+
+  it.skipIf(hasDatabase)("losing a status race rolls back the ledger rows already written (no partial changes)", async () => {
+    const item = newItem();
+    await seedStock(item, "SITE-A", 10);
+    const created = await createTransfer(item, 10);
+
+    // Simulate another transaction changing the status between our read and our write.
+    const spy = vi.mocked(prisma.transfer.updateMany);
+    spy.mockImplementationOnce((async () => ({ count: 0 })) as never);
+
+    const res = await request(app).post(`/api/v1/transfers/${created.body.id}/dispatch`).set(headers);
+    expect(res.status).toBe(409);
+    expect(await stock(item, "SITE-A")).toBe(10);
+    expect(await stock(item, "IN_TRANSIT")).toBe(0);
+    expect(store.movements.filter((m) => m.reference === created.body.reference)).toHaveLength(0);
+    expect((await request(app).get(`/api/v1/transfers/${created.body.id}`).set(headers)).body.status).toBe("DRAFT");
   });
 });
