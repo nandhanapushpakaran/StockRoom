@@ -421,3 +421,75 @@ describe("Two-step stock transfers – state transition validation", () => {
     expect((await request(app).get(`/api/v1/transfers/${created.body.id}`).set(headers)).body.status).toBe("DRAFT");
   });
 });
+
+describe("Two-step stock transfers – end-to-end workflow", () => {
+  it("full lifecycle writes balanced, append-only ledger entries referencing the transfer", async () => {
+    const item = newItem();
+    await seedStock(item, "SITE-A", 25);
+    const created = await request(app)
+      .post("/api/v1/transfers")
+      .set(headers)
+      .send({ item, fromSite: "SITE-A", toSite: "SITE-B", quantity: 10, reference: `E2E-${runId}` });
+    expect(created.status).toBe(201);
+    expect(created.body.reference).toBe(`E2E-${runId}`);
+
+    const duplicateRef = await request(app)
+      .post("/api/v1/transfers")
+      .set(headers)
+      .send({ item, fromSite: "SITE-A", toSite: "SITE-B", quantity: 1, reference: `E2E-${runId}` });
+    expect(duplicateRef.status).toBe(409);
+
+    expect((await request(app).post(`/api/v1/transfers/${created.body.id}/dispatch`).set(headers)).status).toBe(200);
+    expect((await request(app).post(`/api/v1/transfers/${created.body.id}/receive`).set(headers)).status).toBe(200);
+
+    expect(await stock(item, "SITE-A")).toBe(15);
+    expect(await stock(item, "IN_TRANSIT")).toBe(0);
+    expect(await stock(item, "SITE-B")).toBe(10);
+
+    const ledger = await request(app).get("/api/v1/movements").query({ item });
+    const transferRows = ledger.body.movements.filter((m: Row) => m.reference === `E2E-${runId}`);
+    expect(transferRows).toHaveLength(4);
+    expect(transferRows.reduce((s: number, m: Row) => s + m.quantity, 0)).toBe(0);
+    expect(transferRows.filter((m: Row) => m.movementType === "TRANSFER_DISPATCH")).toHaveLength(2);
+    expect(transferRows.filter((m: Row) => m.movementType === "TRANSFER_RECEIPT")).toHaveLength(2);
+
+    const list = await request(app).get("/api/v1/transfers").set(headers);
+    expect(list.status).toBe(200);
+    expect(list.body.data.find((t: Row) => t.id === created.body.id)?.status).toBe("RECEIVED");
+  });
+
+  it("transfers are isolated per company", async () => {
+    const item = newItem();
+    const id = await dispatched(item, 10);
+    const other = { "x-company-id": `other-${runId}` };
+    expect((await request(app).get(`/api/v1/transfers/${id}`).set(other)).status).toBe(404);
+    expect((await request(app).post(`/api/v1/transfers/${id}/receive`).set(other)).status).toBe(404);
+    expect(await stock(item, "IN_TRANSIT")).toBe(10);
+  });
+
+  it.skipIf(hasDatabase)("a failure mid-receipt leaves no partial stock or status change", async () => {
+    const item = newItem();
+    const id = await dispatched(item, 10);
+
+    // First ledger write succeeds, second fails unexpectedly.
+    const spy = vi.mocked(prisma.movement.create);
+    const original = spy.getMockImplementation()!;
+    spy.mockImplementationOnce(original as never).mockImplementationOnce((async () => {
+      throw new Error("simulated database failure");
+    }) as never);
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const res = await request(app).post(`/api/v1/transfers/${id}/receive`).set(headers);
+    errSpy.mockRestore();
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: "Internal Server Error" });
+
+    expect(await stock(item, "IN_TRANSIT")).toBe(10);
+    expect(await stock(item, "SITE-B")).toBe(0);
+    expect((await request(app).get(`/api/v1/transfers/${id}`).set(headers)).body.status).toBe("DISPATCHED");
+
+    // The transfer can still be received normally afterwards.
+    expect((await request(app).post(`/api/v1/transfers/${id}/receive`).set(headers)).status).toBe(200);
+    expect(await stock(item, "SITE-B")).toBe(10);
+  });
+});
