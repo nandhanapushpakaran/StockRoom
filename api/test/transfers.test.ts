@@ -153,3 +153,55 @@ describe("Two-step stock transfers – creation", () => {
     expect(await stock(item, "IN_TRANSIT")).toBe(0);
   });
 });
+
+describe("Two-step stock transfers – dispatch", () => {
+  it("dispatch succeeds, reduces source stock and increases in-transit stock", async () => {
+    const item = newItem();
+    await seedStock(item, "SITE-A", 10);
+    const created = await createTransfer(item, 10);
+
+    const res = await request(app).post(`/api/v1/transfers/${created.body.id}/dispatch`).set(headers);
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe("DISPATCHED");
+    expect(res.body.dispatchedAt).toBeTruthy();
+
+    expect(await stock(item, "SITE-A")).toBe(0);
+    expect(await stock(item, "IN_TRANSIT")).toBe(10);
+    expect(await stock(item, "SITE-B")).toBe(0);
+
+    const fetched = await request(app).get(`/api/v1/transfers/${created.body.id}`).set(headers);
+    expect(fetched.body.status).toBe("DISPATCHED");
+  });
+
+  it("insufficient stock prevents dispatch and leaves no partial changes", async () => {
+    const item = newItem();
+    await seedStock(item, "SITE-A", 4);
+    const created = await createTransfer(item, 10);
+
+    const res = await request(app).post(`/api/v1/transfers/${created.body.id}/dispatch`).set(headers);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/Insufficient stock/);
+
+    expect(await stock(item, "SITE-A")).toBe(4);
+    expect(await stock(item, "IN_TRANSIT")).toBe(0);
+    const fetched = await request(app).get(`/api/v1/transfers/${created.body.id}`).set(headers);
+    expect(fetched.body.status).toBe("DRAFT");
+  });
+
+  it("returns 404 when dispatching an unknown transfer", async () => {
+    const res = await request(app).post("/api/v1/transfers/does-not-exist/dispatch").set(headers);
+    expect(res.status).toBe(404);
+  });
+
+  it("dispatching an already dispatched transfer is rejected without new movements", async () => {
+    const item = newItem();
+    await seedStock(item, "SITE-A", 20);
+    const created = await createTransfer(item, 10);
+    expect((await request(app).post(`/api/v1/transfers/${created.body.id}/dispatch`).set(headers)).status).toBe(200);
+
+    const again = await request(app).post(`/api/v1/transfers/${created.body.id}/dispatch`).set(headers);
+    expect(again.status).toBe(409);
+    expect(await stock(item, "SITE-A")).toBe(10);
+    expect(await stock(item, "IN_TRANSIT")).toBe(10);
+  });
+});
