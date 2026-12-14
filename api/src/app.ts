@@ -1,8 +1,9 @@
-﻿import express, { NextFunction, Request, Response } from "express";
+import express, { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import healthRouter from "./modules/health/health.router";
 import movementsRouter from "./modules/movements/movements.router";
 import { tenantRouter } from "./modules/tenant/tenant.router";
+import { transfersRouter } from "./modules/transfers/transfers.router";
 
 export function createApp() {
   const app = express();
@@ -13,6 +14,7 @@ export function createApp() {
   app.use("/api/v1/health", healthRouter);
   app.use("/api/v1/movements", movementsRouter);
   app.use("/api/v1/tenant", tenantRouter);
+  app.use("/api/v1/transfers", transfersRouter);
 
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     console.error(err);

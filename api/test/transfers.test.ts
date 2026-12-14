@@ -1,0 +1,155 @@
+import request from "supertest";
+import { describe, expect, it, vi } from "vitest";
+import { createApp } from "../src/app";
+import { prisma } from "../src/lib/prisma";
+
+const hasDatabase = Boolean(process.env.DATABASE_URL);
+
+// ---------------------------------------------------------------------------
+// In-memory fallback (same convention as movements/tenant tests) so CI passes
+// without DATABASE_URL. $transaction is serialised and rolls back on error,
+// mirroring PostgreSQL transaction semantics for these tests.
+// ---------------------------------------------------------------------------
+type Row = Record<string, any>;
+const store: { transfers: Row[]; movements: Row[] } = { transfers: [], movements: [] };
+let seq = 0;
+
+function matches(row: Row, where: Row = {}) {
+  return Object.entries(where).every(([k, v]) => v === undefined || row[k] === v);
+}
+
+if (!hasDatabase) {
+  vi.spyOn(prisma.transfer, "create").mockImplementation((async ({ data }: any) => {
+    const rec = {
+      id: `trf-${++seq}`,
+      status: "DRAFT",
+      createdAt: new Date(),
+      dispatchedAt: null,
+      receivedAt: null,
+      ...data,
+    };
+    store.transfers.push(rec);
+    return { ...rec };
+  }) as never);
+
+  vi.spyOn(prisma.transfer, "findFirst").mockImplementation((async ({ where }: any) => {
+    const rec = store.transfers.find((t) => matches(t, where));
+    return rec ? { ...rec } : null;
+  }) as never);
+
+  vi.spyOn(prisma.transfer, "findMany").mockImplementation((async ({ where }: any) => {
+    return store.transfers.filter((t) => matches(t, where)).map((t) => ({ ...t }));
+  }) as never);
+
+  vi.spyOn(prisma.transfer, "updateMany").mockImplementation((async ({ where, data }: any) => {
+    const rows = store.transfers.filter((t) => matches(t, where));
+    rows.forEach((t) => Object.assign(t, data));
+    return { count: rows.length };
+  }) as never);
+
+  vi.spyOn(prisma.movement, "create").mockImplementation((async ({ data }: any) => {
+    const rec = { id: `mov-${++seq}`, createdAt: new Date(), reference: null, ...data };
+    store.movements.push(rec);
+    return { ...rec };
+  }) as never);
+
+  vi.spyOn(prisma.movement, "aggregate").mockImplementation((async ({ where }: any) => {
+    const sum = store.movements.filter((m) => matches(m, where)).reduce((a, m) => a + m.quantity, 0);
+    return { _sum: { quantity: sum } };
+  }) as never);
+
+  vi.spyOn(prisma.movement, "findMany").mockImplementation((async ({ where }: any = {}) => {
+    return store.movements.filter((m) => matches(m, where)).map((m) => ({ ...m }));
+  }) as never);
+
+  let chain: Promise<unknown> = Promise.resolve();
+  vi.spyOn(prisma, "$transaction").mockImplementation(((fn: (tx: typeof prisma) => Promise<unknown>) => {
+    const run = chain.then(async () => {
+      const snapshot = {
+        transfers: store.transfers.map((t) => ({ ...t })),
+        movements: store.movements.map((m) => ({ ...m })),
+      };
+      try {
+        return await fn(prisma);
+      } catch (err) {
+        store.transfers = snapshot.transfers;
+        store.movements = snapshot.movements;
+        throw err;
+      }
+    });
+    chain = run.catch(() => undefined);
+    return run;
+  }) as never);
+}
+
+const app = createApp();
+const runId = Date.now();
+const COMPANY = `company-trf-${runId}`;
+const headers = { "x-company-id": COMPANY, "x-actor": "test-user" };
+
+let itemSeq = 0;
+function newItem() {
+  return `TRF-ITEM-${runId}-${++itemSeq}`;
+}
+
+async function stock(item: string, site: string) {
+  const res = await request(app).get("/api/v1/tenant/stock").set(headers).query({ item, site });
+  const row = res.body.data.find((r: Row) => r.item === item && r.site === site);
+  return row?.stockOnHand ?? 0;
+}
+
+async function seedStock(item: string, site: string, quantity: number) {
+  const res = await request(app)
+    .post("/api/v1/tenant/stock/movements")
+    .set(headers)
+    .send({ item, site, quantity, movementType: "ADJUSTMENT" });
+  expect(res.status).toBe(201);
+}
+
+async function createTransfer(item: string, quantity = 10, fromSite = "SITE-A", toSite = "SITE-B") {
+  return request(app).post("/api/v1/transfers").set(headers).send({ item, fromSite, toSite, quantity });
+}
+
+describe("Two-step stock transfers – creation", () => {
+  it("requires tenant context", async () => {
+    const res = await request(app).post("/api/v1/transfers").send({});
+    expect(res.status).toBe(401);
+  });
+
+  it("creates a new transfer in DRAFT status", async () => {
+    const item = newItem();
+    const res = await createTransfer(item);
+    expect(res.status).toBe(201);
+    expect(res.body.status).toBe("DRAFT");
+    expect(res.body).toMatchObject({ item, fromSite: "SITE-A", toSite: "SITE-B", quantity: 10, companyId: COMPANY });
+    expect(res.body.reference).toBeTruthy();
+
+    const fetched = await request(app).get(`/api/v1/transfers/${res.body.id}`).set(headers);
+    expect(fetched.status).toBe(200);
+    expect(fetched.body.status).toBe("DRAFT");
+  });
+
+  it("rejects invalid input with 400", async () => {
+    const item = newItem();
+    expect((await createTransfer(item, 0)).status).toBe(400);
+    expect((await createTransfer(item, -5)).status).toBe(400);
+    expect((await createTransfer(item, 1.5)).status).toBe(400);
+    expect((await createTransfer(item, 5, "SITE-A", "SITE-A")).status).toBe(400);
+    expect((await createTransfer("", 5)).status).toBe(400);
+  });
+
+  it("returns 404 for an unknown transfer", async () => {
+    const res = await request(app).get("/api/v1/transfers/does-not-exist").set(headers);
+    expect(res.status).toBe(404);
+  });
+
+  it("a draft transfer does not affect stock", async () => {
+    const item = newItem();
+    await seedStock(item, "SITE-A", 10);
+    const res = await createTransfer(item, 10);
+    expect(res.status).toBe(201);
+    expect(await stock(item, "SITE-A")).toBe(10);
+    expect(await stock(item, "SITE-B")).toBe(0);
+    expect(await stock(item, "IN_TRANSIT")).toBe(0);
+  });
+});

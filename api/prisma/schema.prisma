@@ -66,3 +66,30 @@ model Movement {
   @@index([companyId, item, site])
   @@index([item, site])
 }
+
+// Two-step stock transfer workflow: DRAFT -> DISPATCHED -> RECEIVED.
+// Stock effects are recorded in the append-only Movement ledger
+// (source -> IN_TRANSIT on dispatch, IN_TRANSIT -> destination on receipt).
+enum TransferStatus {
+  DRAFT
+  DISPATCHED
+  RECEIVED
+}
+
+model Transfer {
+  id           String         @id @default(cuid())
+  companyId    String
+  reference    String
+  item         String
+  fromSite     String
+  toSite       String
+  quantity     Int
+  status       TransferStatus @default(DRAFT)
+  actor        String
+  createdAt    DateTime       @default(now())
+  dispatchedAt DateTime?
+  receivedAt   DateTime?
+
+  @@unique([companyId, reference])
+  @@index([companyId, status])
+}
