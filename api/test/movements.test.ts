@@ -1,4 +1,4 @@
-﻿import request from "supertest";
+import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import { prisma } from "../src/lib/prisma";
@@ -7,6 +7,7 @@ const hasDatabase = Boolean(process.env.DATABASE_URL);
 
 interface MockMovement {
   id: string;
+  companyId: string;
   item: string;
   site: string;
   quantity: number;
@@ -17,9 +18,14 @@ interface MockMovement {
 const mockStore: MockMovement[] = [];
 
 if (!hasDatabase) {
-  vi.spyOn(prisma.movement, "create").mockImplementation((async ({ data }: { data: Omit<MockMovement, "id" | "createdAt"> }) => {
+  vi.spyOn(prisma, "$transaction").mockImplementation((async (fn: (tx: typeof prisma) => unknown) => {
+    return fn(prisma);
+  }) as never);
+
+  vi.spyOn(prisma.movement, "create").mockImplementation((async ({ data }: { data: Omit<MockMovement, "id" | "createdAt" | "companyId"> & { companyId?: string } }) => {
     const record: MockMovement = {
       id: `mock-${mockStore.length + 1}`,
+      companyId: data.companyId ?? "default-company",
       item: data.item,
       site: data.site,
       quantity: data.quantity,

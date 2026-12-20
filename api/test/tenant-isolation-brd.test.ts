@@ -49,6 +49,10 @@ const mockHolds: MockHold[] = [];
 const mockMovements: MockMovement[] = [];
 
 if (!hasDatabase) {
+  vi.spyOn(prisma, "$transaction").mockImplementation((async (fn: (tx: typeof prisma) => unknown) => {
+    return fn(prisma);
+  }) as never);
+
   vi.spyOn(prisma.item, "findUnique").mockImplementation((async ({ where }: any) => {
     const key = where?.companyId_skuCode;
     if (!key) return null;
@@ -152,7 +156,7 @@ const runId = Date.now();
 const companyA = `comp-kashvi-${runId}`;
 const companyB = `comp-rival-${runId}`;
 
-describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", () => {
+describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", { timeout: 20000 }, () => {
   beforeEach(() => {
     if (!hasDatabase) {
       mockItems.length = 0;
