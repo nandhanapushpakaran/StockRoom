@@ -1,5 +1,6 @@
-﻿import { Request, Response, Router } from "express";
+import { Request, Response, Router } from "express";
 import { prisma } from "../../lib/prisma";
+import { emitStockUpdated } from "../../lib/socket";
 
 const movementsRouter = Router();
 
@@ -27,13 +28,36 @@ movementsRouter.post("/", async (req: Request, res: Response, next) => {
       return res.status(400).json({ error: "actor is required and must be a non-empty string" });
     }
 
-    const movement = await prisma.movement.create({
-      data: {
-        item: item.trim(),
-        site: site.trim(),
-        quantity,
-        actor: actor.trim(),
-      },
+    const { movement, newStock } = await prisma.$transaction(async (tx) => {
+      const created = await tx.movement.create({
+        data: {
+          item: item.trim(),
+          site: site.trim(),
+          quantity,
+          actor: actor.trim(),
+        },
+      });
+
+      const aggregation = await tx.movement.aggregate({
+        where: {
+          companyId: created.companyId,
+          item: created.item,
+          site: created.site,
+        },
+        _sum: { quantity: true },
+      });
+
+      return {
+        movement: created,
+        newStock: aggregation._sum.quantity ?? 0,
+      };
+    }, { maxWait: 15_000, timeout: 15_000 });
+
+    emitStockUpdated({
+      companyId: movement.companyId,
+      item: movement.item,
+      site: movement.site,
+      newStock,
     });
 
     return res.status(201).json(movement);
