@@ -450,7 +450,10 @@ describe("Two-step stock transfers – end-to-end workflow", () => {
     expect(await stock(item, "IN_TRANSIT")).toBe(0);
     expect(await stock(item, "SITE-B")).toBe(10);
 
-    const ledger = await request(app).get("/api/v1/movements").query({ item });
+    const ledger = await request(app)
+      .get("/api/v1/movements")
+      .set(headers)
+      .query({ item });
     const transferRows = ledger.body.movements.filter((m: Row) => m.reference === `E2E-${runId}`);
     expect(transferRows).toHaveLength(4);
     expect(transferRows.reduce((s: number, m: Row) => s + m.quantity, 0)).toBe(0);
