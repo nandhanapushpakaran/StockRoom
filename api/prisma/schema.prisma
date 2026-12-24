@@ -71,32 +71,6 @@ model Movement {
 // Stock effects are recorded in the append-only Movement ledger
 // (source -> IN_TRANSIT on dispatch, IN_TRANSIT -> destination on receipt).
 
-enum StockCountStatus {
-  PENDING_APPROVAL
-  APPROVED
-  NO_DIFFERENCE
-}
-
-model StockCount {
-  id              String           @id @default(cuid())
-  companyId       String
-  item            String
-  site            String
-  countedQuantity Int
-  systemQuantity  Int
-  difference      Int
-  status          StockCountStatus @default(PENDING_APPROVAL)
-  actor           String
-  createdAt       DateTime         @default(now())
-  approvedAt      DateTime?
-  approvedBy      String?
-
-  @@index([companyId, status])
-  @@index([companyId, item, site])
-}
-
-
-
 enum TransferStatus {
   DRAFT
   DISPATCHED
