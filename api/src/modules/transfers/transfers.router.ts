@@ -59,26 +59,63 @@ async function guardedStatusUpdate(
   }
 }
 
+function isDuplicateReferenceError(err: unknown): boolean {
+  if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== "P2002") {
+    return false;
+  }
+  const target = err.meta?.target;
+  return (
+    Array.isArray(target) &&
+    target.length === 2 &&
+    target.includes("companyId") &&
+    target.includes("reference")
+  );
+}
+
+/**
+ * Acquires a PostgreSQL transaction-level advisory lock scoped to a single
+ * (companyId, item, fromSite) tuple so concurrent dispatches of different
+ * transfers serialize their stock check and debit until commit/rollback.
+ */
+async function lockSourceStock(
+  tx: Prisma.TransactionClient,
+  companyId: string,
+  item: string,
+  fromSite: string,
+) {
+  const lockKey = JSON.stringify([companyId, item, fromSite]);
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0::bigint))`;
+}
+
 transfersRouter.post("/:id/dispatch", async (req: TenantRequest, res: Response, next) => {
   const companyId = req.tenant!.companyId;
   const actor = req.tenant!.actor;
 
   try {
     const result = await prisma.$transaction(async (tx) => {
+      const initial = await tx.transfer.findFirst({ where: { id: req.params.id, companyId } });
+      if (!initial) {
+        throw new TransferError(404, "Transfer not found");
+      }
+      if (!initial.fromSite || !initial.toSite || initial.fromSite === initial.toSite) {
+        throw new TransferError(400, "Transfer has invalid source or destination location");
+      }
+      if (initial.fromSite === IN_TRANSIT_SITE || initial.toSite === IN_TRANSIT_SITE) {
+        throw new TransferError(400, `${IN_TRANSIT_SITE} is reserved and cannot be a transfer location`);
+      }
+      if (!Number.isInteger(initial.quantity) || initial.quantity <= 0) {
+        throw new TransferError(400, "Transfer quantity must be a positive integer");
+      }
+
+      await lockSourceStock(tx, companyId, initial.item, initial.fromSite);
+
+      // Re-read after acquiring the lock so duplicate concurrent dispatches
+      // see the committed status (409) rather than a post-debit stock error (400).
       const transfer = await tx.transfer.findFirst({ where: { id: req.params.id, companyId } });
       if (!transfer) {
         throw new TransferError(404, "Transfer not found");
       }
       assertTransition(transfer.status, "DISPATCHED", transfer.reference);
-      if (!transfer.fromSite || !transfer.toSite || transfer.fromSite === transfer.toSite) {
-        throw new TransferError(400, "Transfer has invalid source or destination location");
-      }
-      if (transfer.fromSite === IN_TRANSIT_SITE || transfer.toSite === IN_TRANSIT_SITE) {
-        throw new TransferError(400, `${IN_TRANSIT_SITE} is reserved and cannot be a transfer location`);
-      }
-      if (!Number.isInteger(transfer.quantity) || transfer.quantity <= 0) {
-        throw new TransferError(400, "Transfer quantity must be a positive integer");
-      }
 
       const agg = await tx.movement.aggregate({
         where: { companyId, item: transfer.item, site: transfer.fromSite },
@@ -222,18 +259,26 @@ transfersRouter.post("/", async (req: TenantRequest, res: Response, next) => {
       return res.status(409).json({ error: `Transfer reference ${refCode} already exists` });
     }
 
-    const transfer = await prisma.transfer.create({
-      data: {
-        companyId,
-        reference: refCode,
-        item: item.trim(),
-        fromSite: fromSite.trim(),
-        toSite: toSite.trim(),
-        quantity,
-        status: "DRAFT",
-        actor,
-      },
-    });
+    let transfer;
+    try {
+      transfer = await prisma.transfer.create({
+        data: {
+          companyId,
+          reference: refCode,
+          item: item.trim(),
+          fromSite: fromSite.trim(),
+          toSite: toSite.trim(),
+          quantity,
+          status: "DRAFT",
+          actor,
+        },
+      });
+    } catch (err) {
+      if (isDuplicateReferenceError(err)) {
+        return res.status(409).json({ error: `Transfer reference ${refCode} already exists` });
+      }
+      throw err;
+    }
 
     return res.status(201).json(transfer);
   } catch (err) {

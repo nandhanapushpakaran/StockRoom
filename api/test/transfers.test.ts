@@ -1,5 +1,7 @@
+import * as crypto from "node:crypto";
 import request from "supertest";
-import { describe, expect, it, vi } from "vitest";
+import { Prisma } from "@prisma/client";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import { prisma } from "../src/lib/prisma";
 import { checkTransition } from "../src/modules/transfers/transfer-status";
@@ -62,6 +64,8 @@ if (!hasDatabase) {
   vi.spyOn(prisma.movement, "findMany").mockImplementation((async ({ where }: any = {}) => {
     return store.movements.filter((m) => matches(m, where)).map((m) => ({ ...m }));
   }) as never);
+
+  vi.spyOn(prisma, "$executeRaw").mockImplementation((async () => 1) as never);
 
   let chain: Promise<unknown> = Promise.resolve();
   vi.spyOn(prisma, "$transaction").mockImplementation(((fn: (tx: typeof prisma) => Promise<unknown>) => {
@@ -491,5 +495,159 @@ describe("Two-step stock transfers – end-to-end workflow", () => {
     // The transfer can still be received normally afterwards.
     expect((await request(app).post(`/api/v1/transfers/${id}/receive`).set(headers)).status).toBe(200);
     expect(await stock(item, "SITE-B")).toBe(10);
+  });
+});
+
+describe.skipIf(hasDatabase)("Two-step stock transfers ÔÇô duplicate reference P2002 handling (mocked)", () => {
+  it("returns 409 instead of 500 when concurrent create hits Prisma P2002", async () => {
+    const item = newItem();
+    const ref = `DUP-RACE-${runId}`;
+
+    // Simulate two simultaneous requests both passing the pre-check findFirst.
+    const findSpy = vi.mocked(prisma.transfer.findFirst);
+    const createSpy = vi.mocked(prisma.transfer.create);
+    const origCreate = createSpy.getMockImplementation()!;
+    findSpy.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    createSpy
+      .mockImplementationOnce(origCreate as never)
+      .mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError("Unique constraint failed on the fields: (`companyId`,`reference`)", {
+          code: "P2002",
+          clientVersion: "6.19.3",
+          meta: { target: ["companyId", "reference"] },
+        }),
+      );
+
+    const results = await Promise.all([
+      request(app).post("/api/v1/transfers").set(headers).send({ item, fromSite: "SITE-A", toSite: "SITE-B", quantity: 5, reference: ref }),
+      request(app).post("/api/v1/transfers").set(headers).send({ item, fromSite: "SITE-A", toSite: "SITE-B", quantity: 5, reference: ref }),
+    ]);
+
+    expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
+    const conflict = results.find((r) => r.status === 409)!;
+    expect(conflict.body.error).toContain(ref);
+    expect(store.transfers.filter((t) => t.companyId === COMPANY && t.reference === ref)).toHaveLength(1);
+  });
+
+  it("does not treat unrelated P2002 constraints as duplicate transfer references", async () => {
+    const ref = `UNRELATED-P2002-${runId}`;
+    vi.mocked(prisma.transfer.findFirst).mockResolvedValueOnce(null);
+    vi.mocked(prisma.transfer.create).mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError("Unique constraint failed", {
+        code: "P2002",
+        clientVersion: "6.19.3",
+        meta: { target: ["anotherField"] },
+      }),
+    );
+
+    const res = await request(app)
+      .post("/api/v1/transfers")
+      .set(headers)
+      .send({ item: newItem(), fromSite: "SITE-A", toSite: "SITE-B", quantity: 5, reference: ref });
+
+    expect(res.status).toBe(500);
+    expect(res.body.error).toBe("Internal Server Error");
+  });
+});
+
+describe.skipIf(!hasDatabase)("Two-step stock transfers ÔÇô PostgreSQL concurrency integration", () => {
+  const pgCompany = crypto.randomUUID();
+  const pgHeaders = { "x-company-id": pgCompany, "x-actor": "pg-conc-test" };
+
+  afterAll(async () => {
+    await prisma.movement.deleteMany({ where: { companyId: pgCompany } });
+    await prisma.transfer.deleteMany({ where: { companyId: pgCompany } });
+  });
+
+  it("prevents negative source stock when two different transfers dispatch concurrently", async () => {
+    const item = `PG-CONC-ITEM-${crypto.randomUUID()}`;
+
+    const seeded = await request(app)
+      .post("/api/v1/tenant/stock/movements")
+      .set(pgHeaders)
+      .send({ item, site: "SITE-A", quantity: 10, movementType: "ADJUSTMENT" });
+    expect(seeded.status).toBe(201);
+
+    const [t1, t2] = await Promise.all([
+      request(app).post("/api/v1/transfers").set(pgHeaders).send({ item, fromSite: "SITE-A", toSite: "SITE-B", quantity: 7 }),
+      request(app).post("/api/v1/transfers").set(pgHeaders).send({ item, fromSite: "SITE-A", toSite: "SITE-B", quantity: 7 }),
+    ]);
+    expect(t1.status).toBe(201);
+    expect(t2.status).toBe(201);
+
+    const [d1, d2] = await Promise.all([
+      request(app).post(`/api/v1/transfers/${t1.body.id}/dispatch`).set(pgHeaders),
+      request(app).post(`/api/v1/transfers/${t2.body.id}/dispatch`).set(pgHeaders),
+    ]);
+
+    const attempts = [
+      { transfer: t1.body, res: d1 },
+      { transfer: t2.body, res: d2 },
+    ];
+    expect(attempts.map((a) => a.res.status).sort()).toEqual([200, 400]);
+
+    const winner = attempts.find((a) => a.res.status === 200)!;
+    const loser = attempts.find((a) => a.res.status === 400)!;
+    expect(loser.res.body.error).toBe("Insufficient stock at SITE-A: available 3, requested 7");
+
+    const sourceAgg = await prisma.movement.aggregate({
+      where: { companyId: pgCompany, item, site: "SITE-A" },
+      _sum: { quantity: true },
+    });
+    const inTransitAgg = await prisma.movement.aggregate({
+      where: { companyId: pgCompany, item, site: "IN_TRANSIT" },
+      _sum: { quantity: true },
+    });
+    const destAgg = await prisma.movement.aggregate({
+      where: { companyId: pgCompany, item, site: "SITE-B" },
+      _sum: { quantity: true },
+    });
+
+    const sourceQty = sourceAgg._sum.quantity ?? 0;
+    const inTransitQty = inTransitAgg._sum.quantity ?? 0;
+    const destQty = destAgg._sum.quantity ?? 0;
+
+    expect(sourceQty).toBe(3);
+    expect(sourceQty).toBeGreaterThanOrEqual(0);
+    expect(inTransitQty).toBe(7);
+    expect(destQty).toBe(0);
+    expect(sourceQty + inTransitQty + destQty).toBe(10);
+
+    const allMovements = await prisma.movement.findMany({
+      where: { companyId: pgCompany, item },
+    });
+    expect(allMovements).toHaveLength(3);
+
+    const dispatchMovements = allMovements.filter((m) => m.movementType === "TRANSFER_DISPATCH");
+    expect(dispatchMovements).toHaveLength(2);
+    expect(dispatchMovements.every((m) => m.reference === winner.transfer.reference)).toBe(true);
+    expect(dispatchMovements.filter((m) => m.site === "SITE-A" && m.quantity === -7)).toHaveLength(1);
+    expect(dispatchMovements.filter((m) => m.site === "IN_TRANSIT" && m.quantity === 7)).toHaveLength(1);
+
+    const winnerRow = await prisma.transfer.findFirst({ where: { id: winner.transfer.id, companyId: pgCompany } });
+    const loserRow = await prisma.transfer.findFirst({ where: { id: loser.transfer.id, companyId: pgCompany } });
+    expect(winnerRow?.status).toBe("DISPATCHED");
+    expect(winnerRow?.dispatchedAt).not.toBeNull();
+    expect(loserRow?.status).toBe("DRAFT");
+    expect(loserRow?.dispatchedAt).toBeNull();
+  });
+
+  it("handles concurrent duplicate transfer references with 201 and 409", async () => {
+    const item = `PG-DUP-REF-${crypto.randomUUID()}`;
+    const ref = `PG-REF-${crypto.randomUUID()}`;
+
+    const [r1, r2] = await Promise.all([
+      request(app).post("/api/v1/transfers").set(pgHeaders).send({ item, fromSite: "SITE-A", toSite: "SITE-B", quantity: 5, reference: ref }),
+      request(app).post("/api/v1/transfers").set(pgHeaders).send({ item, fromSite: "SITE-A", toSite: "SITE-B", quantity: 5, reference: ref }),
+    ]);
+
+    expect([r1.status, r2.status].sort()).toEqual([201, 409]);
+    const conflict = [r1, r2].find((r) => r.status === 409)!;
+    expect(conflict.body.error).toContain(ref);
+
+    const rows = await prisma.transfer.findMany({
+      where: { companyId: pgCompany, reference: ref },
+    });
+    expect(rows).toHaveLength(1);
   });
 });
