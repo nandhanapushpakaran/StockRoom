@@ -1,6 +1,6 @@
 ﻿import { Request, Response, Router } from "express";
 import { prisma } from "../../lib/prisma";
-import { requireTenant, TenantRequest } from "../../middleware/tenant";
+import { TenantRequest } from "../../middleware/tenant";
 
 const movementsRouter = Router();
 
@@ -11,7 +11,7 @@ function methodNotAllowed(_req: Request, res: Response) {
   });
 }
 
-movementsRouter.post("/", requireTenant, async (req: TenantRequest, res: Response, next) => {
+movementsRouter.post("/", async (req: TenantRequest, res: Response, next) => {
   try {
     const { item, site, quantity } = req.body ?? {};
 
@@ -40,7 +40,7 @@ movementsRouter.post("/", requireTenant, async (req: TenantRequest, res: Respons
   }
 });
 
-movementsRouter.get("/stock", requireTenant, async (req: TenantRequest, res: Response, next) => {
+movementsRouter.get("/stock", async (req: TenantRequest, res: Response, next) => {
   try {
     const item = typeof req.query.item === "string" ? req.query.item.trim() : "";
     const site = typeof req.query.site === "string" ? req.query.site.trim() : "";
@@ -64,7 +64,7 @@ movementsRouter.get("/stock", requireTenant, async (req: TenantRequest, res: Res
   }
 });
 
-movementsRouter.get("/", requireTenant, async (req: TenantRequest, res: Response, next) => {
+movementsRouter.get("/", async (req: TenantRequest, res: Response, next) => {
   try {
     const item = typeof req.query.item === "string" ? req.query.item.trim() : undefined;
     const site = typeof req.query.site === "string" ? req.query.site.trim() : undefined;

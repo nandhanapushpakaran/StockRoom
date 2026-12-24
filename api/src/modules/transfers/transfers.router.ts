@@ -1,7 +1,7 @@
 import { Response, Router } from "express";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
-import { requireTenant, TenantRequest } from "../../middleware/tenant";
+import { TenantRequest } from "../../middleware/tenant";
 import { checkTransition, TransferStatusValue } from "./transfer-status";
 
 /**
@@ -11,8 +11,6 @@ import { checkTransition, TransferStatusValue } from "./transfer-status";
  * A DRAFT transfer never touches stock.
  */
 export const transfersRouter = Router();
-
-transfersRouter.use(requireTenant);
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";

@@ -1,11 +1,9 @@
 import { Prisma, StockCountStatus } from "@prisma/client";
 import { Response, Router } from "express";
 import { prisma } from "../../lib/prisma";
-import { requireTenant, TenantRequest } from "../../middleware/tenant";
+import { requireTenantRole, TenantRequest } from "../../middleware/tenant";
 
 export const countsRouter = Router();
-
-countsRouter.use(requireTenant);
 
 class CountError extends Error {
   constructor(public readonly status: number, message: string) {
@@ -96,7 +94,7 @@ countsRouter.get("/", async (req: TenantRequest, res: Response, next) => {
   }
 });
 
-countsRouter.post("/:id/approve", async (req: TenantRequest, res: Response, next) => {
+countsRouter.post("/:id/approve", requireTenantRole("OWNER", "ADMIN"), async (req: TenantRequest, res: Response, next) => {
   try {
     const companyId = req.tenant!.companyId;
     const actor = req.tenant!.actor;

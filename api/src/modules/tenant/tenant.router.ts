@@ -1,10 +1,8 @@
 ﻿import { Router, Response } from "express";
 import { prisma } from "../../lib/prisma";
-import { requireTenant, TenantRequest } from "../../middleware/tenant";
+import { TenantRequest } from "../../middleware/tenant";
 
 export const tenantRouter = Router();
-
-tenantRouter.use(requireTenant);
 
 // --- ITEMS (Company-Scoped Item Master & Size-Ratio Sets) ---
 tenantRouter.post("/items", async (req: TenantRequest, res: Response) => {
@@ -182,7 +180,7 @@ tenantRouter.post("/holds/:id/resolve", async (req: TenantRequest, res: Response
   }
 
   const updated = await prisma.hold.update({
-    where: { id: hold.id },
+    where: { id: hold.id, companyId },
     data: { status: action, resolvedAt: new Date() },
   });
 

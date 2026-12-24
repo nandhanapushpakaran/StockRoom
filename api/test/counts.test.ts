@@ -1,7 +1,8 @@
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import { prisma } from "../src/lib/prisma";
+import { installAuthLookupMocks, tenantHeaders } from "./auth-test-helpers";
 
 type Row = Record<string, any>;
 const store: { counts: Row[]; movements: Row[] } = { counts: [], movements: [] };
@@ -76,7 +77,18 @@ vi.spyOn(prisma, "$transaction").mockImplementation(((fn: (tx: typeof prisma) =>
 const app = createApp();
 const companyA = "count-company-a";
 const companyB = "count-company-b";
-const headersA = { "x-company-id": companyA, "x-actor": "count-user-a" };
+const authMocks = installAuthLookupMocks();
+let headersA: Record<string, string>;
+let headersB: Record<string, string>;
+
+beforeAll(async () => {
+  authMocks.setUser("count-user-a");
+  authMocks.setUser("count-user-b");
+  authMocks.setMembership("count-user-a", companyA, "OWNER");
+  authMocks.setMembership("count-user-b", companyB, "OWNER");
+  headersA = await tenantHeaders("count-user-a", companyA, { "x-actor": "forged-header-actor" });
+  headersB = await tenantHeaders("count-user-b", companyB);
+});
 
 beforeEach(() => {
   store.counts.length = 0;
@@ -182,7 +194,7 @@ describe("Stock count and approval API", () => {
   it("scopes count listing and approval to the authenticated tenant", async () => {
     await seedMovement(companyB, "SKU-5", "SITE-A", 8);
     const countA = await createCount("SKU-5", 1);
-    const countB = await createCount("SKU-5", 2, { "x-company-id": companyB });
+    const countB = await createCount("SKU-5", 2, headersB);
 
     expect(countA.body.systemQuantity).toBe(0);
     expect(countB.body.systemQuantity).toBe(8);

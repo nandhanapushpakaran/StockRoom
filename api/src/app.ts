@@ -6,6 +6,8 @@ import { tenantRouter } from "./modules/tenant/tenant.router";
 import { transfersRouter } from "./modules/transfers/transfers.router";
 import { countsRouter } from "./modules/counts/counts.router";
 import { createAuthRouter } from "./modules/auth/auth.router";
+import { requireAuthenticatedUser } from "./modules/auth/auth.middleware";
+import { requireTenant } from "./middleware/tenant";
 
 export function createApp() {
   const app = express();
@@ -15,10 +17,10 @@ export function createApp() {
 
   app.use("/api/v1/health", healthRouter);
   app.use("/api/v1/auth", createAuthRouter());
-  app.use("/api/v1/movements", movementsRouter);
-  app.use("/api/v1/tenant", tenantRouter);
-  app.use("/api/v1/transfers", transfersRouter);
-  app.use("/api/v1/counts", countsRouter);
+  app.use("/api/v1/movements", requireAuthenticatedUser, requireTenant, movementsRouter);
+  app.use("/api/v1/tenant", requireAuthenticatedUser, requireTenant, tenantRouter);
+  app.use("/api/v1/transfers", requireAuthenticatedUser, requireTenant, transfersRouter);
+  app.use("/api/v1/counts", requireAuthenticatedUser, requireTenant, countsRouter);
 
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     console.error(err);
