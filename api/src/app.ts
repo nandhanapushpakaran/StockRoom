@@ -8,6 +8,8 @@ import { countsRouter } from "./modules/counts/counts.router";
 import { createAuthRouter } from "./modules/auth/auth.router";
 import { requireAuthenticatedUser } from "./modules/auth/auth.middleware";
 import { requireTenant } from "./middleware/tenant";
+import { requirePlatformAdmin } from "./middleware/platform-admin";
+import { platformCompaniesRouter } from "./modules/platform/companies.router";
 
 export function createApp() {
   const app = express();
@@ -17,6 +19,12 @@ export function createApp() {
 
   app.use("/api/v1/health", healthRouter);
   app.use("/api/v1/auth", createAuthRouter());
+  app.use(
+    "/api/v1/platform/companies",
+    requireAuthenticatedUser,
+    requirePlatformAdmin,
+    platformCompaniesRouter,
+  );
   app.use("/api/v1/movements", requireAuthenticatedUser, requireTenant, movementsRouter);
   app.use("/api/v1/tenant", requireAuthenticatedUser, requireTenant, tenantRouter);
   app.use("/api/v1/transfers", requireAuthenticatedUser, requireTenant, transfersRouter);
