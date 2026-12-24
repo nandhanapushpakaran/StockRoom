@@ -1,10 +1,11 @@
 import * as crypto from "node:crypto";
 import request from "supertest";
 import { Prisma } from "@prisma/client";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import { prisma } from "../src/lib/prisma";
 import { checkTransition } from "../src/modules/transfers/transfer-status";
+import { installAuthLookupMocks, tenantHeaders } from "./auth-test-helpers";
 
 const hasDatabase = Boolean(process.env.DATABASE_URL);
 
@@ -90,7 +91,56 @@ if (!hasDatabase) {
 const app = createApp();
 const runId = Date.now();
 const COMPANY = `company-trf-${runId}`;
-const headers = { "x-company-id": COMPANY, "x-actor": "test-user" };
+const OTHER_COMPANY = `other-company-trf-${runId}`;
+const USER = `transfer-user-${runId}`;
+const OTHER_USER = `transfer-other-user-${runId}`;
+let headers: Record<string, string>;
+let otherHeaders: Record<string, string>;
+let authMocks: ReturnType<typeof installAuthLookupMocks> | undefined;
+
+beforeAll(async () => {
+  if (hasDatabase) {
+    await prisma.company.createMany({
+      data: [
+        { id: COMPANY, name: "Transfer Test Company", code: `TRF-${runId}`, activatedAt: new Date() },
+        { id: OTHER_COMPANY, name: "Other Transfer Test Company", code: `OTRF-${runId}`, activatedAt: new Date() },
+      ],
+    });
+    await prisma.user.createMany({
+      data: [
+        { id: USER, email: `${USER}@example.com`, passwordHash: "unused-test-hash" },
+        { id: OTHER_USER, email: `${OTHER_USER}@example.com`, passwordHash: "unused-test-hash" },
+      ],
+    });
+    await prisma.companyMembership.createMany({
+      data: [
+        { userId: USER, companyId: COMPANY, role: "OWNER" },
+        { userId: OTHER_USER, companyId: OTHER_COMPANY, role: "OWNER" },
+      ],
+    });
+  } else {
+    authMocks = installAuthLookupMocks();
+    authMocks.setUser(USER);
+    authMocks.setUser(OTHER_USER);
+    authMocks.setMembership(USER, COMPANY, "OWNER");
+    authMocks.setMembership(OTHER_USER, OTHER_COMPANY, "OWNER");
+  }
+  headers = await tenantHeaders(USER, COMPANY, { "x-actor": "test-user" });
+  otherHeaders = await tenantHeaders(OTHER_USER, OTHER_COMPANY);
+});
+
+afterAll(async () => {
+  if (hasDatabase) {
+    await prisma.movement.deleteMany({ where: { companyId: { in: [COMPANY, OTHER_COMPANY] } } });
+    await prisma.transfer.deleteMany({ where: { companyId: { in: [COMPANY, OTHER_COMPANY] } } });
+    await prisma.companyMembership.deleteMany({
+      where: { companyId: { in: [COMPANY, OTHER_COMPANY] } },
+    });
+    await prisma.user.deleteMany({ where: { id: { in: [USER, OTHER_USER] } } });
+    await prisma.company.deleteMany({ where: { id: { in: [COMPANY, OTHER_COMPANY] } } });
+    await prisma.$disconnect();
+  }
+});
 
 let itemSeq = 0;
 function newItem() {
@@ -336,7 +386,7 @@ describe("Two-step stock transfers – stock in transit", () => {
     expect(id).toBeTruthy();
     const other = await request(app)
       .get("/api/v1/transfers/in-transit")
-      .set({ "x-company-id": `other-${runId}` });
+      .set(otherHeaders);
     expect(other.status).toBe(200);
     expect(other.body.balances.find((b: Row) => b.item === item)).toBeUndefined();
     expect(other.body.transfers.find((t: Row) => t.item === item)).toBeUndefined();
@@ -468,7 +518,7 @@ describe("Two-step stock transfers – end-to-end workflow", () => {
   it("transfers are isolated per company", async () => {
     const item = newItem();
     const id = await dispatched(item, 10);
-    const other = { "x-company-id": `other-${runId}` };
+    const other = otherHeaders;
     expect((await request(app).get(`/api/v1/transfers/${id}`).set(other)).status).toBe(404);
     expect((await request(app).post(`/api/v1/transfers/${id}/receive`).set(other)).status).toBe(404);
     expect(await stock(item, "IN_TRANSIT")).toBe(10);
@@ -555,11 +605,37 @@ describe.skipIf(hasDatabase)("Two-step stock transfers ÔÇô duplicate referenc
 
 describe.skipIf(!hasDatabase)("Two-step stock transfers ÔÇô PostgreSQL concurrency integration", () => {
   const pgCompany = crypto.randomUUID();
-  const pgHeaders = { "x-company-id": pgCompany, "x-actor": "pg-conc-test" };
+  const pgUser = crypto.randomUUID();
+  let pgHeaders: Record<string, string>;
+
+  beforeAll(async () => {
+    await prisma.company.create({
+      data: {
+        id: pgCompany,
+        name: "Transfer Concurrency Test Company",
+        code: `TRF-PG-${pgCompany}`,
+        activatedAt: new Date(),
+      },
+    });
+    await prisma.user.create({
+      data: {
+        id: pgUser,
+        email: `${pgUser}@example.com`,
+        passwordHash: "unused-test-hash",
+      },
+    });
+    await prisma.companyMembership.create({
+      data: { userId: pgUser, companyId: pgCompany, role: "OWNER" },
+    });
+    pgHeaders = await tenantHeaders(pgUser, pgCompany, { "x-actor": "pg-conc-test" });
+  });
 
   afterAll(async () => {
     await prisma.movement.deleteMany({ where: { companyId: pgCompany } });
     await prisma.transfer.deleteMany({ where: { companyId: pgCompany } });
+    await prisma.companyMembership.deleteMany({ where: { companyId: pgCompany } });
+    await prisma.user.deleteMany({ where: { id: pgUser } });
+    await prisma.company.deleteMany({ where: { id: pgCompany } });
   });
 
   it("prevents negative source stock when two different transfers dispatch concurrently", async () => {

@@ -1,7 +1,8 @@
 import request from "supertest";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import { prisma } from "../src/lib/prisma";
+import { installAuthLookupMocks, tenantHeaders } from "./auth-test-helpers";
 
 const hasDatabase = Boolean(process.env.DATABASE_URL);
 
@@ -47,6 +48,14 @@ interface MockMovement {
 const mockItems: MockItem[] = [];
 const mockHolds: MockHold[] = [];
 const mockMovements: MockMovement[] = [];
+const runId = Date.now();
+const companyA = `comp-kashvi-${runId}`;
+const companyB = `comp-rival-${runId}`;
+const userA = `tenant-user-a-${runId}`;
+const userB = `tenant-user-b-${runId}`;
+let headersA: Record<string, string>;
+let headersB: Record<string, string>;
+let authMocks: ReturnType<typeof installAuthLookupMocks> | undefined;
 
 if (!hasDatabase) {
   vi.spyOn(prisma.item, "findUnique").mockImplementation((async ({ where }: any) => {
@@ -148,9 +157,47 @@ if (!hasDatabase) {
 }
 
 const app = createApp();
-const runId = Date.now();
-const companyA = `comp-kashvi-${runId}`;
-const companyB = `comp-rival-${runId}`;
+
+beforeAll(async () => {
+  if (hasDatabase) {
+    await prisma.company.createMany({
+      data: [
+        {
+          id: companyA,
+          name: "Kashvi Apparel Retail",
+          code: `KASHVI-${runId}`,
+          activatedAt: new Date(),
+        },
+        {
+          id: companyB,
+          name: "Rival Fashion Pvt Ltd",
+          code: `RIVAL-${runId}`,
+          activatedAt: new Date(),
+        },
+      ],
+    });
+    await prisma.user.createMany({
+      data: [
+        { id: userA, email: `${userA}@example.com`, passwordHash: "unused-test-hash" },
+        { id: userB, email: `${userB}@example.com`, passwordHash: "unused-test-hash" },
+      ],
+    });
+    await prisma.companyMembership.createMany({
+      data: [
+        { userId: userA, companyId: companyA, role: "OWNER" },
+        { userId: userB, companyId: companyB, role: "OWNER" },
+      ],
+    });
+  } else {
+    authMocks = installAuthLookupMocks();
+    authMocks.setUser(userA);
+    authMocks.setUser(userB);
+    authMocks.setMembership(userA, companyA, "OWNER");
+    authMocks.setMembership(userB, companyB, "OWNER");
+  }
+  headersA = await tenantHeaders(userA, companyA);
+  headersB = await tenantHeaders(userB, companyB);
+});
 
 describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", () => {
   beforeEach(() => {
@@ -166,25 +213,18 @@ describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", () => {
       await prisma.movement.deleteMany({ where: { companyId: { in: [companyA, companyB] } } });
       await prisma.hold.deleteMany({ where: { companyId: { in: [companyA, companyB] } } });
       await prisma.item.deleteMany({ where: { companyId: { in: [companyA, companyB] } } });
+      await prisma.companyMembership.deleteMany({ where: { companyId: { in: [companyA, companyB] } } });
+      await prisma.user.deleteMany({ where: { id: { in: [userA, userB] } } });
       await prisma.company.deleteMany({ where: { id: { in: [companyA, companyB] } } });
       await prisma.$disconnect();
     }
   });
 
   it("proves a user of Company A cannot read Company B's items or stock", async () => {
-    if (hasDatabase) {
-      await prisma.company.createMany({
-        data: [
-          { id: companyA, name: "Kashvi Apparel Retail", code: `KASHVI-${runId}` },
-          { id: companyB, name: "Rival Fashion Pvt Ltd", code: `RIVAL-${runId}` },
-        ],
-      });
-    }
-
     // Create item & stock for Company A
     const itemARes = await request(app)
       .post("/api/v1/tenant/items")
-      .set("Authorization", `Bearer company:${companyA}:nikhil`)
+      .set(headersA)
       .send({
         skuCode: "KURTI-RED-M",
         styleCode: "KURTI-01",
@@ -195,13 +235,13 @@ describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", () => {
 
     await request(app)
       .post("/api/v1/tenant/stock/movements")
-      .set("Authorization", `Bearer company:${companyA}:nikhil`)
+      .set(headersA)
       .send({ item: "KURTI-RED-M", site: "STORE-1", quantity: 40, movementType: "RECEIPT" });
 
     // Create item & stock for Company B
     const itemBRes = await request(app)
       .post("/api/v1/tenant/items")
-      .set("Authorization", `Bearer company:${companyB}:other-user`)
+      .set(headersB)
       .send({
         skuCode: "SAREE-GOLD-FS",
         styleCode: "SAREE-99",
@@ -212,13 +252,13 @@ describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", () => {
 
     await request(app)
       .post("/api/v1/tenant/stock/movements")
-      .set("Authorization", `Bearer company:${companyB}:other-user`)
+      .set(headersB)
       .send({ item: "SAREE-GOLD-FS", site: "STORE-1", quantity: 100, movementType: "RECEIPT" });
 
     // Log in as Company A user and query stock & items
     const stockAsA = await request(app)
       .get("/api/v1/tenant/stock")
-      .set("Authorization", `Bearer company:${companyA}:nikhil`);
+      .set(headersA);
 
     expect(stockAsA.status).toBe(200);
     expect(stockAsA.body.data).toHaveLength(1);
@@ -229,7 +269,7 @@ describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", () => {
     const crossItemLookup = await request(app)
       .get("/api/v1/tenant/stock")
       .query({ item: "SAREE-GOLD-FS" })
-      .set("Authorization", `Bearer company:${companyA}:nikhil`);
+      .set(headersA);
     expect(crossItemLookup.status).toBe(200);
     expect(crossItemLookup.body.data).toEqual([]);
   });
@@ -239,42 +279,40 @@ describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", () => {
 
     await request(app)
       .post("/api/v1/tenant/stock/movements")
-      .set("x-company-id", companyA)
-      .set("x-actor", "nikhil")
+      .set(headersA)
       .send({ item: sku, site: "STORE-1", quantity: 10, movementType: "RECEIPT" });
 
     // Place TAILOR hold for 4 units -> available stock drops from 10 to 6
     const holdRes = await request(app)
       .post("/api/v1/tenant/holds")
-      .set("x-company-id", companyA)
-      .set("x-actor", "nikhil")
+      .set(headersA)
       .send({ item: sku, site: "STORE-1", holdType: "TAILOR", quantity: 4, reference: "TAILOR-ORD-12" });
     expect(holdRes.status).toBe(201);
 
     const afterHoldStock = await request(app)
       .get("/api/v1/tenant/stock")
       .query({ item: sku, site: "STORE-1" })
-      .set("x-company-id", companyA);
+      .set(headersA);
     expect(afterHoldStock.body.data[0].stockOnHand).toBe(6);
 
     // Over-holding beyond available (6) must be rejected with 400
     const overHold = await request(app)
       .post("/api/v1/tenant/holds")
-      .set("x-company-id", companyA)
+      .set(headersA)
       .send({ item: sku, site: "STORE-1", holdType: "CUSTOMER", quantity: 7 });
     expect(overHold.status).toBe(400);
 
     // Release hold -> available stock restores to 10
     const releaseRes = await request(app)
       .post(`/api/v1/tenant/holds/${holdRes.body.id}/resolve`)
-      .set("x-company-id", companyA)
+      .set(headersA)
       .send({ action: "RELEASED" });
     expect(releaseRes.status).toBe(200);
 
     const restoredStock = await request(app)
       .get("/api/v1/tenant/stock")
       .query({ item: sku, site: "STORE-1" })
-      .set("x-company-id", companyA);
+      .set(headersA);
     expect(restoredStock.body.data[0].stockOnHand).toBe(10);
   });
 
@@ -283,7 +321,7 @@ describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", () => {
 
     const createSet = await request(app)
       .post("/api/v1/tenant/items")
-      .set("x-company-id", companyA)
+      .set(headersA)
       .send({
         skuCode: setSku,
         styleCode: `ANARKALI-${runId}`,
@@ -297,14 +335,13 @@ describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", () => {
     // Receive 3 intact sets at warehouse
     await request(app)
       .post("/api/v1/tenant/stock/movements")
-      .set("x-company-id", companyA)
+      .set(headersA)
       .send({ item: setSku, site: "WAREHOUSE-1", quantity: 3, movementType: "RECEIPT" });
 
     // Unpack 2 sets -> -2 sets, +2 S, +4 M, +2 L
     const unpackRes = await request(app)
       .post("/api/v1/tenant/sets/unpack")
-      .set("x-company-id", companyA)
-      .set("x-actor", "warehouse-lead")
+      .set(headersA)
       .send({ setSkuCode: setSku, site: "WAREHOUSE-1", setsToUnpack: 2 });
 
     expect(unpackRes.status).toBe(200);
@@ -317,7 +354,7 @@ describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", () => {
     const stockAll = await request(app)
       .get("/api/v1/tenant/stock")
       .query({ site: "WAREHOUSE-1" })
-      .set("x-company-id", companyA);
+      .set(headersA);
 
     const byItem = Object.fromEntries(stockAll.body.data.map((r: { item: string; stockOnHand: number }) => [r.item, r.stockOnHand]));
     expect(byItem[setSku]).toBe(1);

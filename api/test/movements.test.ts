@@ -2,6 +2,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import { prisma } from "../src/lib/prisma";
+import { installAuthLookupMocks, tenantHeaders } from "./auth-test-helpers";
 
 const hasDatabase = Boolean(process.env.DATABASE_URL);
 
@@ -63,20 +64,43 @@ const testItem = `TEST-ITEM-${runId}`;
 const testSite = "SITE-A";
 const companyA = `movement-company-a-${runId}`;
 const companyB = `movement-company-b-${runId}`;
-const headersA = { "x-company-id": companyA, "x-actor": "tenant-actor-a" };
-const headersB = { "x-company-id": companyB, "x-actor": "tenant-actor-b" };
+const userA = `movement-user-a-${runId}`;
+const userB = `movement-user-b-${runId}`;
+let headersA: Record<string, string>;
+let headersB: Record<string, string>;
+let authMocks: ReturnType<typeof installAuthLookupMocks> | undefined;
 
 describe("Stock Movement Ledger API (/api/v1/movements)", () => {
   beforeAll(async () => {
     if (hasDatabase) {
       await prisma.company.createMany({
         data: [
-          { id: companyA, name: "Movement Test Company A", code: `MOV-A-${runId}` },
-          { id: companyB, name: "Movement Test Company B", code: `MOV-B-${runId}` },
+          { id: companyA, name: "Movement Test Company A", code: `MOV-A-${runId}`, activatedAt: new Date() },
+          { id: companyB, name: "Movement Test Company B", code: `MOV-B-${runId}`, activatedAt: new Date() },
+        ],
+      });
+      await prisma.user.createMany({
+        data: [
+          { id: userA, email: `${userA}@example.com`, passwordHash: "unused-test-hash" },
+          { id: userB, email: `${userB}@example.com`, passwordHash: "unused-test-hash" },
+        ],
+      });
+      await prisma.companyMembership.createMany({
+        data: [
+          { userId: userA, companyId: companyA, role: "OWNER" },
+          { userId: userB, companyId: companyB, role: "OWNER" },
         ],
       });
       await prisma.movement.deleteMany({ where: { companyId: { in: [companyA, companyB] } } });
+    } else {
+      authMocks = installAuthLookupMocks();
+      authMocks.setUser(userA);
+      authMocks.setUser(userB);
+      authMocks.setMembership(userA, companyA, "OWNER");
+      authMocks.setMembership(userB, companyB, "OWNER");
     }
+    headersA = await tenantHeaders(userA, companyA, { "x-actor": "tenant-actor-a" });
+    headersB = await tenantHeaders(userB, companyB, { "x-actor": "tenant-actor-b" });
   });
 
   beforeEach(() => {
@@ -88,6 +112,8 @@ describe("Stock Movement Ledger API (/api/v1/movements)", () => {
   afterAll(async () => {
     if (hasDatabase) {
       await prisma.movement.deleteMany({ where: { companyId: { in: [companyA, companyB] } } });
+      await prisma.companyMembership.deleteMany({ where: { companyId: { in: [companyA, companyB] } } });
+      await prisma.user.deleteMany({ where: { id: { in: [userA, userB] } } });
       await prisma.company.deleteMany({ where: { id: { in: [companyA, companyB] } } });
       await prisma.$disconnect();
     }
@@ -150,7 +176,7 @@ describe("Stock Movement Ledger API (/api/v1/movements)", () => {
 
     expect(res.status).toBe(201);
     expect(res.body.companyId).toBe(companyA);
-    expect(res.body.actor).toBe(headersA["x-actor"]);
+    expect(res.body.actor).toBe(userA);
   });
 
   it("scopes movement history and stock totals to the selected company", async () => {
@@ -193,9 +219,9 @@ describe("Stock Movement Ledger API (/api/v1/movements)", () => {
   });
 
   it("blocks PUT, PATCH, and DELETE requests with 405 Method Not Allowed", async () => {
-    const putRes = await request(app).put("/api/v1/movements/123").send({ quantity: 999 });
-    const patchRes = await request(app).patch("/api/v1/movements/123").send({ quantity: 999 });
-    const delRes = await request(app).delete("/api/v1/movements/123");
+    const putRes = await request(app).put("/api/v1/movements/123").set(headersA).send({ quantity: 999 });
+    const patchRes = await request(app).patch("/api/v1/movements/123").set(headersA).send({ quantity: 999 });
+    const delRes = await request(app).delete("/api/v1/movements/123").set(headersA);
 
     expect(putRes.status).toBe(405);
     expect(patchRes.status).toBe(405);
