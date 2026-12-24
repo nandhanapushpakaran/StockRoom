@@ -8,13 +8,19 @@ datasource db {
 }
 
 model Company {
-  id        String     @id @default(cuid())
-  name      String
-  code      String     @unique
-  createdAt DateTime   @default(now())
-  items     Item[]
-
-  holds     Hold[]
+  id          String              @id @default(cuid())
+  name        String
+  code        String              @unique
+  createdAt   DateTime            @default(now())
+  deletedAt   DateTime?
+  activatedAt DateTime?
+  items       Item[]
+  holds       Hold[]
+  movements   Movement[]
+  transfers   Transfer[]
+  stockCounts StockCount[]
+  memberships CompanyMembership[]
+  invitations CompanyInvitation[]
 }
 
 model Item {
@@ -28,7 +34,7 @@ model Item {
   setRatio  Json?
   createdAt DateTime @default(now())
 
-  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
 
   @@unique([companyId, skuCode])
   @@index([companyId, styleCode])
@@ -47,14 +53,14 @@ model Hold {
   createdAt  DateTime  @default(now())
   resolvedAt DateTime?
 
-  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
 
   @@index([companyId, item, site, status])
 }
 
 model Movement {
   id           String   @id @default(cuid())
-  companyId    String   @default("default-company")
+  companyId    String
   item         String
   site         String
   quantity     Int
@@ -62,6 +68,8 @@ model Movement {
   reference    String?
   actor        String
   createdAt    DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
 
   @@index([companyId, item, site])
   @@index([item, site])
@@ -74,18 +82,20 @@ enum StockCountStatus {
 }
 
 model StockCount {
-  id               String           @id @default(cuid())
-  companyId        String
-  item             String
-  site             String
-  countedQuantity  Int
-  systemQuantity   Int
-  difference       Int
-  status           StockCountStatus @default(PENDING_APPROVAL)
-  actor            String
-  createdAt        DateTime         @default(now())
-  approvedAt       DateTime?
-  approvedBy       String?
+  id              String           @id @default(cuid())
+  companyId       String
+  item            String
+  site            String
+  countedQuantity Int
+  systemQuantity  Int
+  difference      Int
+  status          StockCountStatus @default(PENDING_APPROVAL)
+  actor           String
+  createdAt       DateTime         @default(now())
+  approvedAt      DateTime?
+  approvedBy      String?
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
 
   @@index([companyId, status])
   @@index([companyId, item, site])
@@ -115,6 +125,64 @@ model Transfer {
   dispatchedAt DateTime?
   receivedAt   DateTime?
 
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+
   @@unique([companyId, reference])
   @@index([companyId, status])
+}
+
+enum PlatformRole {
+  PLATFORM_ADMIN
+}
+
+enum CompanyRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum InvitationPurpose {
+  INITIAL_OWNER
+  MEMBER
+}
+
+model User {
+  id           String              @id @default(cuid())
+  email        String              @unique
+  passwordHash String
+  platformRole PlatformRole?
+  disabledAt   DateTime?
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+  memberships  CompanyMembership[]
+}
+
+model CompanyMembership {
+  userId    String
+  companyId String
+  role      CompanyRole @default(MEMBER)
+  createdAt DateTime    @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Restrict)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+
+  @@id([userId, companyId])
+  @@index([companyId, role])
+}
+
+model CompanyInvitation {
+  id         String            @id @default(cuid())
+  companyId  String
+  tokenHash  String            @unique
+  email      String
+  role       CompanyRole
+  purpose    InvitationPurpose
+  expiresAt  DateTime
+  acceptedAt DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime          @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+
+  @@index([companyId, email, expiresAt])
 }
