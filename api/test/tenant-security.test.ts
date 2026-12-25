@@ -113,6 +113,30 @@ describe("tenant authentication and membership authorization", () => {
     expect(prisma.companyMembership.findUnique).toHaveBeenCalledTimes(2);
   });
 
+  it("blocks deactivated memberships and restores access after reactivation", async () => {
+    const headers = await selectedCompanyHeaders();
+
+    const allowed = await request(app)
+      .get("/api/v1/tenant/items")
+      .set(headers);
+
+    auth.setMembership(userId, companyA, "OWNER", {
+      deactivatedAt: new Date(),
+    });
+    const deactivated = await request(app)
+      .get("/api/v1/tenant/items")
+      .set(headers);
+
+    auth.setMembership(userId, companyA, "OWNER");
+    const reactivated = await request(app)
+      .get("/api/v1/tenant/items")
+      .set(headers);
+
+    expect(allowed.status).toBe(200);
+    expect(deactivated.status).toBe(403);
+    expect(reactivated.status).toBe(200);
+  });
+
   it("rejects disabled users, deleted companies, and inactive companies", async () => {
     auth.setUser(userId, { disabledAt: new Date() });
     const headers = await selectedCompanyHeaders();

@@ -15,6 +15,7 @@ type TestMembership = {
   userId: string;
   companyId: string;
   role: "OWNER" | "ADMIN" | "MEMBER";
+  deactivatedAt: Date | null;
   company: {
     deletedAt: Date | null;
     activatedAt: Date | null;
@@ -27,7 +28,7 @@ export interface AuthLookupMocks {
     userId: string,
     companyId: string,
     role: TestMembership["role"] | null,
-    lifecycle?: Partial<TestMembership["company"]>,
+    lifecycle?: Partial<TestMembership["company"]> & { deactivatedAt?: Date | null },
   ): void;
 }
 
@@ -75,6 +76,7 @@ export function installAuthLookupMocks(): AuthLookupMocks {
               userId,
               companyId,
               role,
+              deactivatedAt: lifecycle.deactivatedAt ?? null,
               company: {
                 deletedAt: null,
                 activatedAt: new Date(),

@@ -161,7 +161,8 @@ model CompanyMembership {
   userId    String
   companyId String
   role      CompanyRole @default(MEMBER)
-  createdAt DateTime    @default(now())
+  createdAt     DateTime    @default(now())
+  deactivatedAt DateTime?
 
   user    User    @relation(fields: [userId], references: [id], onDelete: Restrict)
   company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
