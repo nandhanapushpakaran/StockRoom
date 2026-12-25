@@ -2,6 +2,7 @@
 import { prisma } from "../../lib/prisma";
 import { TenantRequest } from "../../middleware/tenant";
 import { membersRouter } from "./members.router";
+import { companyRouter } from "./company.router";
 
 export const tenantRouter = Router();
 
@@ -276,3 +277,4 @@ tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response) => {
 });
 
 tenantRouter.use("/members", membersRouter);
+tenantRouter.use("/company", companyRouter);
