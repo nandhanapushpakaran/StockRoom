@@ -53,6 +53,7 @@ const acceptanceRateLimit = rateLimit({
   message: { error: "Too many invitation acceptance attempts" },
 });
 
+// Initial company owner invitation acceptance.
 invitationsRouter.post(
   "/accept",
   acceptanceRateLimit,
@@ -205,6 +206,140 @@ invitationsRouter.post(
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         return res.status(400).json({ error: INVALID_INVITATION_ERROR });
       }
+      return next(error);
+    }
+  },
+);
+
+// Existing authenticated users accept invitations to join a company as MEMBER.
+invitationsRouter.post(
+  "/accept-member",
+  acceptanceRateLimit,
+  requireAuthenticatedUser,
+  async (req: Request, res: Response, next: NextFunction) => {
+    const input = acceptanceInput(req.body);
+
+    if (!input || input.password !== undefined) {
+      return res.status(400).json({
+        error: "A valid invitation token is required",
+      });
+    }
+
+    const tokenHash = createHash("sha256")
+      .update(input.token, "utf8")
+      .digest("hex");
+
+    const now = new Date();
+
+    try {
+      const result = await prisma.$transaction(async (transaction) => {
+        const invitation = await transaction.companyInvitation.findUnique({
+          where: { tokenHash },
+          select: {
+            id: true,
+            companyId: true,
+            email: true,
+            role: true,
+            purpose: true,
+            expiresAt: true,
+            acceptedAt: true,
+            revokedAt: true,
+            company: {
+              select: {
+                deletedAt: true,
+                activatedAt: true,
+              },
+            },
+          },
+        });
+
+        if (
+          !invitation ||
+          invitation.acceptedAt ||
+          invitation.revokedAt ||
+          invitation.expiresAt <= now ||
+          invitation.purpose !== InvitationPurpose.MEMBER ||
+          invitation.role !== "MEMBER" ||
+          invitation.company.deletedAt ||
+          !invitation.company.activatedAt
+        ) {
+          return { error: "invalid" as const };
+        }
+
+        const invitationEmail = normalizeEmail(invitation.email);
+
+        if (
+          !isValidEmail(invitationEmail) ||
+          normalizeEmail(req.authenticatedUser!.email) !== invitationEmail
+        ) {
+          return { error: "invalid" as const };
+        }
+
+        const user = await transaction.user.findUnique({
+          where: { id: req.authenticatedUser!.id },
+          select: { id: true, email: true },
+        });
+
+        if (!user || normalizeEmail(user.email) !== invitationEmail) {
+          return { error: "invalid" as const };
+        }
+
+        const claimTime = new Date();
+
+        const claim = await transaction.companyInvitation.updateMany({
+          where: {
+            id: invitation.id,
+            purpose: InvitationPurpose.MEMBER,
+            role: "MEMBER",
+            acceptedAt: null,
+            revokedAt: null,
+            expiresAt: { gt: claimTime },
+            company: {
+              is: {
+                deletedAt: null,
+                activatedAt: { not: null },
+              },
+            },
+          },
+          data: { acceptedAt: claimTime },
+        });
+
+        if (claim.count !== 1) {
+          return { error: "invalid" as const };
+        }
+
+        await transaction.companyMembership.create({
+          data: {
+            userId: user.id,
+            companyId: invitation.companyId,
+            role: "MEMBER",
+          },
+        });
+
+        return { companyId: invitation.companyId };
+      });
+
+      if ("error" in result) {
+        return res.status(400).json({
+          error: INVALID_INVITATION_ERROR,
+        });
+      }
+
+      return res.status(200).json({
+        message: "Invitation accepted",
+        companyId: result.companyId,
+        role: "MEMBER",
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2002"
+      ) {
+        return res.status(400).json({
+          error: INVALID_INVITATION_ERROR,
+        });
+      }
+
       return next(error);
     }
   },
