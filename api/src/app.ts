@@ -10,6 +10,7 @@ import { requireAuthenticatedUser } from "./modules/auth/auth.middleware";
 import { requireTenant } from "./middleware/tenant";
 import { requirePlatformAdmin } from "./middleware/platform-admin";
 import { platformCompaniesRouter } from "./modules/platform/companies.router";
+import { invitationsRouter } from "./modules/invitations/invitations.router";
 
 export function createApp() {
   const app = express();
@@ -19,6 +20,7 @@ export function createApp() {
 
   app.use("/api/v1/health", healthRouter);
   app.use("/api/v1/auth", createAuthRouter());
+  app.use("/api/v1/invitations", invitationsRouter);
   app.use(
     "/api/v1/platform/companies",
     requireAuthenticatedUser,
