@@ -38,6 +38,7 @@ export async function requireTenant(
         userId: true,
         companyId: true,
         role: true,
+        deactivatedAt: true,
         company: {
           select: {
             deletedAt: true,
@@ -49,6 +50,9 @@ export async function requireTenant(
 
     if (!membership) {
       return res.status(403).json({ error: "Company membership required" });
+    }
+    if (membership.deactivatedAt) {
+      return res.status(403).json({ error: "Company membership is deactivated" });
     }
     if (membership.company.deletedAt || !membership.company.activatedAt) {
       return res.status(403).json({ error: "Company is not active" });

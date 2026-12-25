@@ -216,6 +216,200 @@ describe("company member management", () => {
   });
 });
 
+describe("company member lifecycle management", () => {
+  function mockLifecycleTransaction(options: {
+    targetRole?: "OWNER" | "ADMIN" | "MEMBER";
+    targetUserId?: string;
+    deactivatedAt?: Date | null;
+    activeOwnerCount?: number;
+    targetExists?: boolean;
+  } = {}) {
+    const target = options.targetExists === false
+      ? null
+      : {
+          userId: options.targetUserId ?? memberId,
+          role: options.targetRole ?? "MEMBER",
+          createdAt: new Date(),
+          deactivatedAt: options.deactivatedAt ?? null,
+        };
+
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{ pg_advisory_xact_lock: null }]),
+      companyMembership: {
+        findUnique: vi.fn().mockResolvedValue(target),
+        count: vi.fn().mockResolvedValue(options.activeOwnerCount ?? 2),
+        update: vi.fn().mockImplementation(async ({ data }: any) => ({
+          ...target,
+          ...data,
+        })),
+        delete: vi.fn().mockResolvedValue({}),
+      },
+    };
+
+    vi.spyOn(prisma, "$transaction").mockImplementation(
+      (async (callback: (transaction: unknown) => Promise<unknown>) =>
+        callback(tx)) as never,
+    );
+
+    return tx;
+  }
+
+  it("allows an owner to change a member role", async () => {
+    const tx = mockLifecycleTransaction();
+    const headers = await headersFor();
+
+    const response = await request(app)
+      .patch(`/api/v1/tenant/members/${memberId}/role`)
+      .set(headers)
+      .send({ role: "ADMIN" });
+
+    expect(response.status).toBe(200);
+    expect(tx.companyMembership.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          userId_companyId: {
+            userId: memberId,
+            companyId,
+          },
+        },
+        data: { role: "ADMIN" },
+      }),
+    );
+  });
+
+  it("does not allow an admin to change member roles", async () => {
+    mockLifecycleTransaction();
+    const headers = await headersFor(adminId, "ADMIN");
+
+    const response = await request(app)
+      .patch(`/api/v1/tenant/members/${memberId}/role`)
+      .set(headers)
+      .send({ role: "ADMIN" });
+
+    expect(response.status).toBe(403);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("prevents demoting the last active owner", async () => {
+    const tx = mockLifecycleTransaction({
+      targetRole: "OWNER",
+      targetUserId: "another-owner",
+      activeOwnerCount: 1,
+    });
+    const headers = await headersFor();
+
+    const response = await request(app)
+      .patch("/api/v1/tenant/members/another-owner/role")
+      .set(headers)
+      .send({ role: "ADMIN" });
+
+    expect(response.status).toBe(409);
+    expect(tx.companyMembership.update).not.toHaveBeenCalled();
+  });
+
+  it("allows an admin to deactivate a member", async () => {
+    const tx = mockLifecycleTransaction();
+    const headers = await headersFor(adminId, "ADMIN");
+
+    const response = await request(app)
+      .patch(`/api/v1/tenant/members/${memberId}/status`)
+      .set(headers)
+      .send({ active: false });
+
+    expect(response.status).toBe(200);
+    expect(tx.companyMembership.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          userId_companyId: {
+            userId: memberId,
+            companyId,
+          },
+        },
+        data: { deactivatedAt: expect.any(Date) },
+      }),
+    );
+  });
+
+  it("does not allow an admin to deactivate an admin account", async () => {
+    const tx = mockLifecycleTransaction({
+      targetRole: "ADMIN",
+      targetUserId: "another-admin",
+    });
+    const headers = await headersFor(adminId, "ADMIN");
+
+    const response = await request(app)
+      .patch("/api/v1/tenant/members/another-admin/status")
+      .set(headers)
+      .send({ active: false });
+
+    expect(response.status).toBe(403);
+    expect(tx.companyMembership.update).not.toHaveBeenCalled();
+  });
+
+  it("prevents deactivating the last active owner", async () => {
+    const tx = mockLifecycleTransaction({
+      targetRole: "OWNER",
+      targetUserId: "another-owner",
+      activeOwnerCount: 1,
+    });
+    const headers = await headersFor();
+
+    const response = await request(app)
+      .patch("/api/v1/tenant/members/another-owner/status")
+      .set(headers)
+      .send({ active: false });
+
+    expect(response.status).toBe(409);
+    expect(tx.companyMembership.update).not.toHaveBeenCalled();
+  });
+
+  it("removes a member only from the selected company", async () => {
+    const tx = mockLifecycleTransaction();
+    const headers = await headersFor();
+
+    const response = await request(app)
+      .delete(`/api/v1/tenant/members/${memberId}`)
+      .set(headers);
+
+    expect(response.status).toBe(200);
+    expect(tx.companyMembership.delete).toHaveBeenCalledWith({
+      where: {
+        userId_companyId: {
+          userId: memberId,
+          companyId,
+        },
+      },
+    });
+  });
+
+  it("returns not found when the target is not a member of this company", async () => {
+    const tx = mockLifecycleTransaction({ targetExists: false });
+    const headers = await headersFor();
+
+    const response = await request(app)
+      .delete("/api/v1/tenant/members/not-in-this-company")
+      .set(headers);
+
+    expect(response.status).toBe(404);
+    expect(tx.companyMembership.delete).not.toHaveBeenCalled();
+  });
+
+  it("prevents users from managing their own membership", async () => {
+    const tx = mockLifecycleTransaction({
+      targetUserId: ownerId,
+      targetRole: "OWNER",
+    });
+    const headers = await headersFor();
+
+    const response = await request(app)
+      .patch(`/api/v1/tenant/members/${ownerId}/status`)
+      .set(headers)
+      .send({ active: false });
+
+    expect(response.status).toBe(403);
+    expect(tx.companyMembership.update).not.toHaveBeenCalled();
+  });
+});
 describe("member invitation acceptance", () => {
   function acceptanceRequest() {
     const acceptanceApp = createApp();
