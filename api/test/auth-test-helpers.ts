@@ -38,9 +38,15 @@ export function installAuthLookupMocks(): AuthLookupMocks {
   const membershipKey = (userId: string, companyId: string) => `${userId}\u0000${companyId}`;
 
   vi.spyOn(prisma.user, "findUnique").mockImplementation((async ({ where }: {
-    where: { id?: string };
+    where: { id?: string; email?: string };
   }) => {
-    return where.id ? users.get(where.id) ?? null : null;
+    if (where.id) return users.get(where.id) ?? null;
+    if (where.email) {
+      return [...users.values()].find(
+        (user) => user.email === where.email,
+      ) ?? null;
+    }
+    return null;
   }) as never);
 
   vi.spyOn(prisma.companyMembership, "findUnique").mockImplementation((async ({ where }: {
