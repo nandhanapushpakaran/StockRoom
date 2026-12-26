@@ -1,3 +1,4 @@
+
 import { createHash } from "node:crypto";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -108,7 +109,6 @@ describe("company member management", () => {
   });
 
   it("allows an owner to invite a member and returns the raw token once", async () => {
-
     const createInvitation = vi
       .spyOn(prisma.companyInvitation, "create")
       .mockImplementation((async ({ data, select }) => ({
@@ -410,6 +410,7 @@ describe("company member lifecycle management", () => {
     expect(tx.companyMembership.update).not.toHaveBeenCalled();
   });
 });
+
 describe("member invitation acceptance", () => {
   function acceptanceRequest() {
     const acceptanceApp = createApp();
@@ -523,6 +524,22 @@ describe("member invitation acceptance", () => {
     const tx = mockAcceptanceTransaction({
       purpose: "INITIAL_OWNER",
       role: "OWNER",
+    });
+    const headers = await tenantHeaders(memberId, companyId);
+
+    const response = await acceptanceRequest()
+      .set("Authorization", headers.Authorization)
+      .send({ token: rawToken });
+
+    expect(response.status).toBe(400);
+    expect(tx.companyInvitation.updateMany).not.toHaveBeenCalled();
+    expect(tx.companyMembership.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects an expired member invitation", async () => {
+    auth.setUser(memberId, { email: "member@example.com" });
+    const tx = mockAcceptanceTransaction({
+      expiresAt: new Date(Date.now() - 60_000),
     });
     const headers = await tenantHeaders(memberId, companyId);
 
