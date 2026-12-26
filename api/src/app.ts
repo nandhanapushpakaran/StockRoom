@@ -11,6 +11,8 @@ import { requireTenant } from "./middleware/tenant";
 import { requirePlatformAdmin } from "./middleware/platform-admin";
 import { platformCompaniesRouter } from "./modules/platform/companies.router";
 import { invitationsRouter } from "./modules/invitations/invitations.router";
+import { importsRouter } from "./modules/imports/imports.router";
+
 
 export function createApp() {
   const app = express();
@@ -31,6 +33,8 @@ export function createApp() {
   app.use("/api/v1/tenant", requireAuthenticatedUser, requireTenant, tenantRouter);
   app.use("/api/v1/transfers", requireAuthenticatedUser, requireTenant, transfersRouter);
   app.use("/api/v1/counts", requireAuthenticatedUser, requireTenant, countsRouter);
+
+  app.use("/api/v1/imports", requireAuthenticatedUser, requireTenant, importsRouter);
 
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     console.error(err);

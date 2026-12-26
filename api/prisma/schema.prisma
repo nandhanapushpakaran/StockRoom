@@ -66,6 +66,7 @@ model Movement {
   quantity     Int
   movementType String   @default("ADJUSTMENT")
   reference    String?
+  sourceKey    String?
   actor        String
   createdAt    DateTime @default(now())
 
@@ -73,6 +74,7 @@ model Movement {
 
   @@index([companyId, item, site])
   @@index([item, site])
+  @@unique([companyId, sourceKey])
 }
 
 enum StockCountStatus {

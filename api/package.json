@@ -11,7 +11,7 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
-    "test": "vitest run",
+    "test": "node scripts/guard-test-db.cjs && vitest run",
     "postinstall": "prisma skills sync || exit 0"
   },
   "dependencies": {
@@ -20,7 +20,8 @@
     "cors": "^2.8.6",
     "express": "^4.22.3",
     "express-rate-limit": "^8.7.6",
-    "jose": "^6.3.1"
+    "jose": "^6.3.1",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
     "@types/cors": "^2.8.19",
