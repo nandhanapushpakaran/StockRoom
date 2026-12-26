@@ -1,6 +1,7 @@
 ﻿import { Router, Response } from "express";
 import { prisma } from "../../lib/prisma";
 import { TenantRequest } from "../../middleware/tenant";
+import { safePublishStockUpdated } from "../../socket";
 import { membersRouter } from "./members.router";
 import { companyRouter } from "./company.router";
 
@@ -83,6 +84,7 @@ tenantRouter.post("/stock/movements", async (req: TenantRequest, res: Response) 
     },
   });
 
+  await safePublishStockUpdated(req.app, companyId, movement.item, movement.site);
   return res.status(201).json(movement);
 });
 
@@ -149,7 +151,7 @@ tenantRouter.post("/holds", async (req: TenantRequest, res: Response) => {
     },
   });
 
-  await prisma.movement.create({
+  const movement = await prisma.movement.create({
     data: {
       companyId,
       item: String(item),
@@ -161,6 +163,7 @@ tenantRouter.post("/holds", async (req: TenantRequest, res: Response) => {
     },
   });
 
+  await safePublishStockUpdated(req.app, companyId, movement.item, movement.site);
   return res.status(201).json(hold);
 });
 
@@ -188,7 +191,7 @@ tenantRouter.post("/holds/:id/resolve", async (req: TenantRequest, res: Response
 
   // If RELEASED back to floor, restore available quantity via append-only movement
   if (action === "RELEASED") {
-    await prisma.movement.create({
+    const movement = await prisma.movement.create({
       data: {
         companyId,
         item: hold.item,
@@ -199,6 +202,7 @@ tenantRouter.post("/holds/:id/resolve", async (req: TenantRequest, res: Response
         actor,
       },
     });
+    await safePublishStockUpdated(req.app, companyId, movement.item, movement.site);
   }
 
   return res.status(200).json(updated);
@@ -236,7 +240,7 @@ tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response) => {
   const unpackRef = `UNPACK-${Date.now()}`;
 
   // Deduct intact sets
-  await prisma.movement.create({
+  const setMovement = await prisma.movement.create({
     data: {
       companyId,
       item: setItem.skuCode,
@@ -247,6 +251,7 @@ tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response) => {
       actor,
     },
   });
+  await safePublishStockUpdated(req.app, companyId, setMovement.item, setMovement.site);
 
   // Credit individual size SKUs (<styleCode>-<colour>-<size>)
   const unpackedSizes: Array<{ skuCode: string; quantityAdded: number }> = [];
@@ -254,7 +259,7 @@ tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response) => {
     const childSku = `${setItem.styleCode}-${setItem.colour}-${size}`;
     const totalQty = qtyPerSet * setsToUnpack;
 
-    await prisma.movement.create({
+    const sizeMovement = await prisma.movement.create({
       data: {
         companyId,
         item: childSku,
@@ -265,6 +270,7 @@ tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response) => {
         actor,
       },
     });
+    await safePublishStockUpdated(req.app, companyId, sizeMovement.item, sizeMovement.site);
     unpackedSizes.push({ skuCode: childSku, quantityAdded: totalQty });
   }
 

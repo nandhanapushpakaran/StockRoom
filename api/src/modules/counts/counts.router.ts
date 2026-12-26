@@ -2,6 +2,7 @@ import { Prisma, StockCountStatus } from "@prisma/client";
 import { Response, Router } from "express";
 import { prisma } from "../../lib/prisma";
 import { requireTenantRole, TenantRequest } from "../../middleware/tenant";
+import { safePublishStockUpdated } from "../../socket";
 
 export const countsRouter = Router();
 
@@ -157,6 +158,9 @@ countsRouter.post("/:id/approve", requireTenantRole("OWNER", "ADMIN"), async (re
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
 
+    if (result.difference !== 0) {
+      await safePublishStockUpdated(req.app, companyId, result.item, result.site);
+    }
     return res.status(200).json(result);
   } catch (err) {
     return handleCountError(err, res, next);

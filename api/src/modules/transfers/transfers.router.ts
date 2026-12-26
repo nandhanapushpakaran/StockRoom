@@ -2,6 +2,7 @@ import { Response, Router } from "express";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { TenantRequest } from "../../middleware/tenant";
+import { safePublishStockUpdated } from "../../socket";
 import { checkTransition, TransferStatusValue } from "./transfer-status";
 
 /**
@@ -156,6 +157,10 @@ transfersRouter.post("/:id/dispatch", async (req: TenantRequest, res: Response, 
       return { ...transfer, status: "DISPATCHED" as const, dispatchedAt: now };
     });
 
+    await Promise.all([
+      safePublishStockUpdated(req.app, companyId, result.item, result.fromSite),
+      safePublishStockUpdated(req.app, companyId, result.item, IN_TRANSIT_SITE),
+    ]);
     return res.status(200).json(result);
   } catch (err) {
     return handleTransferError(err, res, next);
@@ -217,6 +222,10 @@ transfersRouter.post("/:id/receive", async (req: TenantRequest, res: Response, n
       return { ...transfer, status: "RECEIVED" as const, receivedAt: now };
     });
 
+    await Promise.all([
+      safePublishStockUpdated(req.app, companyId, result.item, IN_TRANSIT_SITE),
+      safePublishStockUpdated(req.app, companyId, result.item, result.toSite),
+    ]);
     return res.status(200).json(result);
   } catch (err) {
     return handleTransferError(err, res, next);

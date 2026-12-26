@@ -103,7 +103,7 @@ describe.skipIf(!hasDump)("client stock file", () => {
 
     // Re-importing the same file must not create additional stock movements.
     expect(afterSecond).toEqual(afterFirst);
-    expect(afterFirst.movements.length).toBeGreaterThan(0);
+    expect(afterFirst.movements).toBeGreaterThan(0);
 
     expect(second.totalRows).toBe(first.totalRows);
     expect(second.loadedRows).toBe(first.loadedRows);
