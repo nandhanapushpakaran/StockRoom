@@ -21,6 +21,7 @@
     "express": "^4.22.3",
     "express-rate-limit": "^8.7.6",
     "jose": "^6.3.1",
+    "socket.io": "^4.8.4",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
@@ -29,6 +30,7 @@
     "@types/node": "^22.20.7",
     "@types/supertest": "^7.2.1",
     "prisma": "6.19.3",
+    "socket.io-client": "^4.8.4",
     "supertest": "^7.3.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",

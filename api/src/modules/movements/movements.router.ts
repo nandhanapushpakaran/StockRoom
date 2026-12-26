@@ -1,6 +1,7 @@
 ﻿import { Request, Response, Router } from "express";
 import { prisma } from "../../lib/prisma";
 import { TenantRequest } from "../../middleware/tenant";
+import { safePublishStockUpdated } from "../../socket";
 
 const movementsRouter = Router();
 
@@ -33,6 +34,13 @@ movementsRouter.post("/", async (req: TenantRequest, res: Response, next) => {
         actor: req.tenant!.actor,
       },
     });
+
+    await safePublishStockUpdated(
+      req.app,
+      req.tenant!.companyId,
+      movement.item,
+      movement.site,
+    );
 
     return res.status(201).json(movement);
   } catch (err) {

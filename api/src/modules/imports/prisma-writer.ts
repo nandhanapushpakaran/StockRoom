@@ -1,6 +1,8 @@
 
 import { Prisma } from "@prisma/client";
+import type { Application } from "express";
 import { prisma } from "../../lib/prisma";
+import { safePublishStockUpdated } from "../../socket";
 import { COMPANY_CODE } from "./stock-dump.rules";
 import type {
   ItemDraft,
@@ -34,6 +36,7 @@ function sameMovement(
 
 export function createPrismaStockDumpWriter(
   companyId: string,
+  app?: Application,
 ): StockDumpWriter {
   if (!companyId.trim()) {
     throw new Error("A company ID is required.");
@@ -123,6 +126,9 @@ export function createPrismaStockDumpWriter(
             createdAt: movement.occurredAt,
           },
         });
+        if (app) {
+          await safePublishStockUpdated(app, companyId, movement.item, movement.site);
+        }
 
         return "created";
       } catch (error) {

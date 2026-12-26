@@ -1,5 +1,22 @@
-﻿const checks = [
-  ["DATABASE_URL", "stockroom_import_test", ["55440"]],
+﻿const fs = require("node:fs");
+const path = require("node:path");
+
+function readDatabaseUrlFromEnvFile() {
+  const envFile = path.join(__dirname, "..", ".env");
+  if (!fs.existsSync(envFile)) return undefined;
+
+  const line = fs.readFileSync(envFile, "utf8")
+    .split(/\r?\n/)
+    .find((entry) => /^\s*(?:export\s+)?DATABASE_URL\s*=/.test(entry));
+  if (!line) return undefined;
+
+  const value = line.slice(line.indexOf("=") + 1).trim();
+  return value.replace(/^(['"])(.*)\1$/, "$2");
+}
+
+const databaseUrlFromEnvFile = readDatabaseUrlFromEnvFile();
+const checks = [
+  ["DATABASE_URL", "stockroom_import_test", ["55440"], databaseUrlFromEnvFile],
   ["AUTH_TEST_DATABASE_URL", "stockroom_auth_primitives_test", ["55439", "55440"]],
   ["INVITATIONS_TEST_DATABASE_URL", "stockroom_invitations_test", ["55439", "55440"]],
   ["COMPANY_PROVISIONING_TEST_DATABASE_URL", "stockroom_company_provisioning_test", ["55439", "55440"]],
@@ -8,8 +25,8 @@
 
 let failed = false;
 
-for (const [variable, expectedDatabase, allowedPorts] of checks) {
-  const value = process.env[variable];
+for (const [variable, expectedDatabase, allowedPorts, envFileValue] of checks) {
+  const value = process.env[variable] ?? envFileValue;
   if (!value) continue;
 
   try {

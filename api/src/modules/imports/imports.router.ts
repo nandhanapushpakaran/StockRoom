@@ -81,7 +81,7 @@ importsRouter.post(
       }
 
       const report = await loadStockDump(
-        createPrismaStockDumpWriter(companyId),
+        createPrismaStockDumpWriter(companyId, req.app),
         {
           filePath,
           companyId,

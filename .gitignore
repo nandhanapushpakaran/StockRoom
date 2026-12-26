@@ -12,3 +12,6 @@ dist/
 # Logs / OS
 *.log
 .DS_Store
+
+# Confidential stock import files
+data/
