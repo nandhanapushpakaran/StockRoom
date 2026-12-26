@@ -1,0 +1,37 @@
+﻿services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: stockroom-local-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: stockroom_local
+      POSTGRES_PASSWORD: stockroom_local_dev
+      POSTGRES_DB: stockroom_local
+    ports:
+      - "127.0.0.1:55441:5432"
+    volumes:
+      - stockroom-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stockroom_local -d stockroom_local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: stockroom-local-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:56380:6379"
+    volumes:
+      - stockroom-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  stockroom-postgres-data:
+  stockroom-redis-data:
