@@ -1,11 +1,11 @@
 import { NextFunction, Router, Response } from "express";
 import { prisma } from "../../lib/prisma";
-import { emitStockUpdated } from "../../lib/socket";
-import { requireTenant, TenantRequest } from "../../middleware/tenant";
+import { TenantRequest } from "../../middleware/tenant";
+import { safePublishStockUpdated } from "../../socket";
+import { membersRouter } from "./members.router";
+import { companyRouter } from "./company.router";
 
 export const tenantRouter = Router();
-
-tenantRouter.use(requireTenant);
 
 // --- ITEMS (Company-Scoped Item Master & Size-Ratio Sets) ---
 tenantRouter.post("/items", async (req: TenantRequest, res: Response) => {
@@ -73,40 +73,19 @@ tenantRouter.post("/stock/movements", async (req: TenantRequest, res: Response, 
       return res.status(400).json({ error: "item, site, and non-zero quantity are required" });
     }
 
-    const normalizedItem = String(item).trim();
-    const normalizedSite = String(site).trim();
-
-    const { movement, newStock } = await prisma.$transaction(async (tx) => {
-      const created = await tx.movement.create({
-        data: {
-          companyId,
-          item: normalizedItem,
-          site: normalizedSite,
-          quantity,
-          movementType: movementType ? String(movementType) : "ADJUSTMENT",
-          reference: reference ? String(reference) : null,
-          actor,
-        },
-      });
-
-      const agg = await tx.movement.aggregate({
-        where: { companyId, item: normalizedItem, site: normalizedSite },
-        _sum: { quantity: true },
-      });
-
-      return {
-        movement: created,
-        newStock: agg._sum.quantity ?? 0,
-      };
-    }, { maxWait: 15_000, timeout: 15_000 });
-
-    emitStockUpdated({
-      companyId,
-      item: normalizedItem,
-      site: normalizedSite,
-      newStock,
+    const movement = await prisma.movement.create({
+      data: {
+        companyId,
+        item: String(item).trim(),
+        site: String(site).trim(),
+        quantity,
+        movementType: movementType ? String(movementType) : "ADJUSTMENT",
+        reference: reference ? String(reference) : null,
+        actor,
+      },
     });
 
+    await safePublishStockUpdated(req.app, companyId, movement.item, movement.site);
     return res.status(201).json(movement);
   } catch (err) {
     return next(err);
@@ -180,7 +159,7 @@ tenantRouter.post("/holds", async (req: TenantRequest, res: Response, next: Next
         },
       });
 
-      await tx.movement.create({
+      const movement = await tx.movement.create({
         data: {
           companyId,
           item: itemKey,
@@ -192,28 +171,14 @@ tenantRouter.post("/holds", async (req: TenantRequest, res: Response, next: Next
         },
       });
 
-      const updatedAgg = await tx.movement.aggregate({
-        where: { companyId, item: itemKey, site: siteKey },
-        _sum: { quantity: true },
-      });
-
-      return {
-        hold,
-        newStock: updatedAgg._sum.quantity ?? 0,
-      };
+      return { hold, movement };
     }, { maxWait: 15_000, timeout: 15_000 });
 
     if ("error" in result) {
       return res.status(400).json({ error: result.error });
     }
 
-    emitStockUpdated({
-      companyId,
-      item: itemKey,
-      site: siteKey,
-      newStock: result.newStock,
-    });
-
+    await safePublishStockUpdated(req.app, companyId, result.movement.item, result.movement.site);
     return res.status(201).json(result.hold);
   } catch (err) {
     return next(err);
@@ -238,15 +203,15 @@ tenantRouter.post("/holds/:id/resolve", async (req: TenantRequest, res: Response
       return res.status(400).json({ error: "Hold is already resolved" });
     }
 
-    const { updated, newStock } = await prisma.$transaction(async (tx) => {
+    const { updated, restoredMovement } = await prisma.$transaction(async (tx) => {
       const resolvedHold = await tx.hold.update({
-        where: { id: hold.id },
+        where: { id: hold.id, companyId },
         data: { status: action, resolvedAt: new Date() },
       });
 
       // If RELEASED back to floor, restore available quantity via append-only movement
       if (action === "RELEASED") {
-        await tx.movement.create({
+        const movement = await tx.movement.create({
           data: {
             companyId,
             item: hold.item,
@@ -257,31 +222,14 @@ tenantRouter.post("/holds/:id/resolve", async (req: TenantRequest, res: Response
             actor,
           },
         });
-
-        const agg = await tx.movement.aggregate({
-          where: { companyId, item: hold.item, site: hold.site },
-          _sum: { quantity: true },
-        });
-
-        return {
-          updated: resolvedHold,
-          newStock: agg._sum.quantity ?? 0,
-        };
+        return { updated: resolvedHold, restoredMovement: movement };
       }
 
-      return {
-        updated: resolvedHold,
-        newStock: null as number | null,
-      };
+      return { updated: resolvedHold, restoredMovement: null };
     }, { maxWait: 15_000, timeout: 15_000 });
 
-    if (newStock !== null) {
-      emitStockUpdated({
-        companyId,
-        item: hold.item,
-        site: hold.site,
-        newStock,
-      });
+    if (restoredMovement) {
+      await safePublishStockUpdated(req.app, companyId, restoredMovement.item, restoredMovement.site);
     }
 
     return res.status(200).json(updated);
@@ -324,10 +272,10 @@ tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response, next
         return { error: `Insufficient set stock (${setStock}) to unpack ${setsToUnpack} sets` as const };
       }
 
-      const stockUpdates: Array<{ companyId: string; item: string; site: string; newStock: number }> = [];
+      const movementsToPublish: Array<{ item: string; site: string }> = [];
 
       // Deduct intact sets
-      await tx.movement.create({
+      const setMovement = await tx.movement.create({
         data: {
           companyId,
           item: setItem.skuCode,
@@ -338,16 +286,7 @@ tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response, next
           actor,
         },
       });
-      const setAgg = await tx.movement.aggregate({
-        where: { companyId, item: setItem.skuCode, site: siteKey },
-        _sum: { quantity: true },
-      });
-      stockUpdates.push({
-        companyId,
-        item: setItem.skuCode,
-        site: siteKey,
-        newStock: setAgg._sum.quantity ?? 0,
-      });
+      movementsToPublish.push({ item: setMovement.item, site: setMovement.site });
 
       // Credit individual size SKUs (<styleCode>-<colour>-<size>)
       const unpackedSizes: Array<{ skuCode: string; quantityAdded: number }> = [];
@@ -355,7 +294,7 @@ tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response, next
         const childSku = `${setItem.styleCode}-${setItem.colour}-${size}`;
         const totalQty = qtyPerSet * setsToUnpack;
 
-        await tx.movement.create({
+        const sizeMovement = await tx.movement.create({
           data: {
             companyId,
             item: childSku,
@@ -366,28 +305,19 @@ tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response, next
             actor,
           },
         });
-        const childAgg = await tx.movement.aggregate({
-          where: { companyId, item: childSku, site: siteKey },
-          _sum: { quantity: true },
-        });
-        stockUpdates.push({
-          companyId,
-          item: childSku,
-          site: siteKey,
-          newStock: childAgg._sum.quantity ?? 0,
-        });
+        movementsToPublish.push({ item: sizeMovement.item, site: sizeMovement.site });
         unpackedSizes.push({ skuCode: childSku, quantityAdded: totalQty });
       }
 
-      return { unpackedSizes, stockUpdates };
+      return { unpackedSizes, movementsToPublish };
     }, { maxWait: 15_000, timeout: 15_000 });
 
     if ("error" in result) {
       return res.status(400).json({ error: result.error });
     }
 
-    for (const update of result.stockUpdates) {
-      emitStockUpdated(update);
+    for (const published of result.movementsToPublish) {
+      await safePublishStockUpdated(req.app, companyId, published.item, published.site);
     }
 
     return res.status(200).json({
@@ -400,3 +330,6 @@ tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response, next
     return next(err);
   }
 });
+
+tenantRouter.use("/members", membersRouter);
+tenantRouter.use("/company", companyRouter);

@@ -3,3 +3,7 @@ node_modules
 .env
 
 /src/generated/prisma
+
+# Confidential stock import files and generated reports
+/data/
+*.backup

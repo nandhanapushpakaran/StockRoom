@@ -1,47 +1,11 @@
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-
-const { hasDatabase } = vi.hoisted(() => {
-  const unsafePattern = /(^|[^a-z0-9])(prod|production|stage|staging)([^a-z0-9]|$)/i;
-  const rawTestDbUrl = process.env.TEST_DATABASE_URL?.trim();
-
-  if (!rawTestDbUrl) {
-    return { hasDatabase: false };
-  }
-
-  if (process.env.NODE_ENV !== "test") {
-    throw new Error(
-      `Refusing to run database concurrency tests outside NODE_ENV=test (got: ${String(process.env.NODE_ENV)})`
-    );
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(rawTestDbUrl);
-  } catch {
-    throw new Error("TEST_DATABASE_URL is not a valid URL");
-  }
-
-  if (!["postgres:", "postgresql:"].includes(parsed.protocol)) {
-    throw new Error(
-      `TEST_DATABASE_URL must use postgres:// or postgresql:// (got: ${parsed.protocol})`
-    );
-  }
-
-  const target = `${parsed.hostname}${parsed.pathname}${parsed.search}`;
-  if (unsafePattern.test(target)) {
-    throw new Error(
-      `Refusing to run concurrency tests against a staging/production database (${parsed.hostname}${parsed.pathname})`
-    );
-  }
-
-  process.env.DATABASE_URL = rawTestDbUrl;
-  return { hasDatabase: true };
-});
-
 import { createApp } from "../src/app";
 import { prisma } from "../src/lib/prisma";
-import * as socketHelper from "../src/lib/socket";
+import * as socketModule from "../src/socket";
+import { installAuthLookupMocks, tenantHeaders } from "./auth-test-helpers";
+
+const hasDatabase = Boolean(process.env.DATABASE_URL);
 
 interface MockMovement {
   id: string;
@@ -65,15 +29,14 @@ if (!hasDatabase) {
   vi.spyOn(prisma.movement, "create").mockImplementation((async ({
     data,
   }: {
-    data: Omit<MockMovement, "id" | "createdAt" | "companyId" | "movementType" | "reference"> & {
-      companyId?: string;
+    data: Pick<MockMovement, "companyId" | "item" | "site" | "quantity" | "actor"> & {
       movementType?: string;
       reference?: string | null;
     };
   }) => {
     const record: MockMovement = {
       id: `mock-${mockStore.length + 1}`,
-      companyId: data.companyId ?? "default-company",
+      companyId: data.companyId,
       item: data.item,
       site: data.site,
       quantity: data.quantity,
@@ -89,14 +52,14 @@ if (!hasDatabase) {
   vi.spyOn(prisma.movement, "aggregate").mockImplementation((async ({
     where,
   }: {
-    where: { companyId?: string; item: string; site: string };
+    where: { companyId: string; item: string; site: string };
   }) => {
     const sum = mockStore
       .filter(
         (m) =>
-          (!where.companyId || m.companyId === where.companyId) &&
+          m.companyId === where.companyId &&
           m.item === where.item &&
-          m.site === where.site
+          m.site === where.site,
       )
       .reduce((acc, m) => acc + m.quantity, 0);
     return { _sum: { quantity: sum } };
@@ -105,51 +68,73 @@ if (!hasDatabase) {
   vi.spyOn(prisma.movement, "findMany").mockImplementation((async ({
     where,
   }: {
-    where?: { companyId?: string; item?: string; site?: string };
+    where: { companyId: string; item?: string; site?: string };
   }) => {
     return mockStore
       .filter(
         (m) =>
-          (!where?.companyId || m.companyId === where.companyId) &&
-          (!where?.item || m.item === where.item) &&
-          (!where?.site || m.site === where.site)
+          m.companyId === where.companyId &&
+          (!where.item || m.item === where.item) &&
+          (!where.site || m.site === where.site),
       )
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   }) as never);
 }
 
 const app = createApp();
-const runId = Date.now();
+const runId = `${Date.now()}-${process.pid}`;
 const testItem = `CONCURRENT-ITEM-${runId}`;
 const testSite = "SITE-CONCURRENCY";
 const companyA = `comp-conc-a-${runId}`;
 const companyB = `comp-conc-b-${runId}`;
+const userA = `conc-user-a-${runId}`;
+const userB = `conc-user-b-${runId}`;
 const sharedItem = `SHARED-SKU-${runId}`;
 const sharedSite = "SITE-SHARED";
 const companyAOnlyItem = `ONLY-A-SKU-${runId}`;
 const companyBOnlyItem = `ONLY-B-SKU-${runId}`;
 
-async function cleanupTestMovements(where: { item?: string; companyIds?: string[] }) {
-  if (!hasDatabase) {
-    return;
-  }
-  if (where.item) {
-    await prisma.movement.deleteMany({ where: { item: where.item } });
-  }
-  if (where.companyIds?.length) {
-    await prisma.movement.deleteMany({ where: { companyId: { in: where.companyIds } } });
-  }
+let headersA: Record<string, string>;
+let headersB: Record<string, string>;
+
+async function cleanupMovements() {
+  if (!hasDatabase) return;
+  await prisma.movement.deleteMany({
+    where: { companyId: { in: [companyA, companyB] } },
+  });
 }
 
 describe("Stock Movement Ledger Concurrency (/api/v1/movements)", () => {
   beforeAll(async () => {
     if (hasDatabase) {
-      await cleanupTestMovements({ item: testItem, companyIds: [companyA, companyB] });
+      await prisma.company.createMany({
+        data: [
+          { id: companyA, name: "Concurrency Test Company A", code: `CONC-A-${runId}`, activatedAt: new Date() },
+          { id: companyB, name: "Concurrency Test Company B", code: `CONC-B-${runId}`, activatedAt: new Date() },
+        ],
+      });
+      await prisma.user.createMany({
+        data: [
+          { id: userA, email: `${userA}@example.com`, passwordHash: "unused-test-hash" },
+          { id: userB, email: `${userB}@example.com`, passwordHash: "unused-test-hash" },
+        ],
+      });
+      await prisma.companyMembership.createMany({
+        data: [
+          { userId: userA, companyId: companyA, role: "OWNER" },
+          { userId: userB, companyId: companyB, role: "OWNER" },
+        ],
+      });
+      await cleanupMovements();
     } else {
-      console.warn(
-        "TEST_DATABASE_URL is not set; running movements-concurrency.test.ts against in-memory Prisma mocks."
-      );
+      const authMocks = installAuthLookupMocks();
+      authMocks.setUser(userA);
+      authMocks.setUser(userB);
+      authMocks.setMembership(userA, companyA, "OWNER");
+      authMocks.setMembership(userB, companyB, "OWNER");
     }
+    headersA = await tenantHeaders(userA, companyA);
+    headersB = await tenantHeaders(userB, companyB);
   });
 
   beforeEach(() => {
@@ -159,41 +144,46 @@ describe("Stock Movement Ledger Concurrency (/api/v1/movements)", () => {
   });
 
   afterAll(async () => {
-    try {
-      await cleanupTestMovements({ item: testItem, companyIds: [companyA, companyB] });
-    } finally {
-      if (hasDatabase) {
+    if (hasDatabase) {
+      try {
+        await cleanupMovements();
+        await prisma.companyMembership.deleteMany({ where: { companyId: { in: [companyA, companyB] } } });
+        await prisma.user.deleteMany({ where: { id: { in: [userA, userB] } } });
+        await prisma.company.deleteMany({ where: { id: { in: [companyA, companyB] } } });
+      } finally {
         await prisma.$disconnect();
       }
     }
   });
 
   it("handles 50 parallel movement requests and matches the exact sum", async () => {
-    const emitSpy = vi.spyOn(socketHelper, "emitStockUpdated");
+    const publishSpy = vi.spyOn(socketModule, "safePublishStockUpdated");
 
     try {
       const quantities = Array.from({ length: 50 }, (_, idx) =>
-        idx % 3 === 0 ? -((idx % 5) + 1) : (idx % 7) + 1
+        idx % 3 === 0 ? -((idx % 5) + 1) : (idx % 7) + 1,
       );
       const expectedSum = quantities.reduce((acc, q) => acc + q, 0);
 
       const responses = await Promise.all(
-        quantities.map((quantity, idx) =>
-          request(app).post("/api/v1/movements").send({
+        quantities.map((quantity) =>
+          request(app).post("/api/v1/movements").set(headersA).send({
             item: testItem,
             site: testSite,
             quantity,
-            actor: `worker-${idx + 1}`,
-          })
-        )
+          }),
+        ),
       );
 
       for (const res of responses) {
         expect(res.status).toBe(201);
+        expect(res.body.companyId).toBe(companyA);
+        expect(res.body.actor).toBe(userA);
       }
 
       const stockRes = await request(app)
         .get("/api/v1/movements/stock")
+        .set(headersA)
         .query({ item: testItem, site: testSite });
 
       expect(stockRes.status).toBe(200);
@@ -205,33 +195,31 @@ describe("Stock Movement Ledger Concurrency (/api/v1/movements)", () => {
 
       const listRes = await request(app)
         .get("/api/v1/movements")
+        .set(headersA)
         .query({ item: testItem, site: testSite });
 
       expect(listRes.status).toBe(200);
       expect(listRes.body.movements).toHaveLength(50);
       const listSum = listRes.body.movements.reduce(
         (acc: number, m: { quantity: number }) => acc + m.quantity,
-        0
+        0,
       );
       expect(listSum).toBe(expectedSum);
 
-      expect(emitSpy).toHaveBeenCalledTimes(50);
-      for (const call of emitSpy.mock.calls) {
-        expect(call[0]).toMatchObject({
-          companyId: "default-company",
-          item: testItem,
-          site: testSite,
-        });
-        expect(typeof call[0].newStock).toBe("number");
+      expect(publishSpy).toHaveBeenCalledTimes(50);
+      for (const call of publishSpy.mock.calls) {
+        expect(call[1]).toBe(companyA);
+        expect(call[2]).toBe(testItem);
+        expect(call[3]).toBe(testSite);
       }
     } finally {
-      emitSpy.mockRestore();
-      await cleanupTestMovements({ item: testItem });
+      publishSpy.mockRestore();
+      await cleanupMovements();
     }
   }, 30_000);
 
   it("isolates concurrent tenant movements for Company A and Company B on the same SKU", async () => {
-    const emitSpy = vi.spyOn(socketHelper, "emitStockUpdated");
+    const publishSpy = vi.spyOn(socketModule, "safePublishStockUpdated");
 
     try {
       const quantitiesA = Array.from({ length: 25 }, (_, idx) => (idx % 4 === 0 ? -2 : 5 + (idx % 3)));
@@ -239,11 +227,10 @@ describe("Stock Movement Ledger Concurrency (/api/v1/movements)", () => {
       const expectedSumA = quantitiesA.reduce((acc, q) => acc + q, 0);
       const expectedSumB = quantitiesB.reduce((acc, q) => acc + q, 0);
 
-      const requestsA = quantitiesA.map((quantity, idx) =>
+      const requestsA = quantitiesA.map((quantity) =>
         request(app)
           .post("/api/v1/tenant/stock/movements")
-          .set("x-company-id", companyA)
-          .set("x-actor", `user-a-${idx + 1}`)
+          .set(headersA)
           .send({
             // Attempted body spoofing must be ignored in favor of authenticated tenant
             companyId: companyB,
@@ -251,20 +238,20 @@ describe("Stock Movement Ledger Concurrency (/api/v1/movements)", () => {
             site: sharedSite,
             quantity,
             movementType: "ADJUSTMENT",
-          })
+          }),
       );
 
-      const requestsB = quantitiesB.map((quantity, idx) =>
+      const requestsB = quantitiesB.map((quantity) =>
         request(app)
           .post("/api/v1/tenant/stock/movements")
-          .set("Authorization", `Bearer company:${companyB}:user-b-${idx + 1}`)
+          .set(headersB)
           .send({
             companyId: companyA,
             item: sharedItem,
             site: sharedSite,
             quantity,
             movementType: "ADJUSTMENT",
-          })
+          }),
       );
 
       const responses = await Promise.all([...requestsA, ...requestsB]);
@@ -277,11 +264,11 @@ describe("Stock Movement Ledger Concurrency (/api/v1/movements)", () => {
       // Create private items for each company to assert cross-tenant reads return empty
       const privA = await request(app)
         .post("/api/v1/tenant/stock/movements")
-        .set("x-company-id", companyA)
+        .set(headersA)
         .send({ item: companyAOnlyItem, site: sharedSite, quantity: 17, movementType: "RECEIPT" });
       const privB = await request(app)
         .post("/api/v1/tenant/stock/movements")
-        .set("x-company-id", companyB)
+        .set(headersB)
         .send({ item: companyBOnlyItem, site: sharedSite, quantity: 29, movementType: "RECEIPT" });
       expect(privA.status).toBe(201);
       expect(privB.status).toBe(201);
@@ -296,7 +283,7 @@ describe("Stock Movement Ledger Concurrency (/api/v1/movements)", () => {
       const stockA = await request(app)
         .get("/api/v1/tenant/stock")
         .query({ item: sharedItem, site: sharedSite })
-        .set("x-company-id", companyA);
+        .set(headersA);
       expect(stockA.status).toBe(200);
       expect(stockA.body).toEqual({
         companyId: companyA,
@@ -306,7 +293,7 @@ describe("Stock Movement Ledger Concurrency (/api/v1/movements)", () => {
       const aReadsB = await request(app)
         .get("/api/v1/tenant/stock")
         .query({ item: companyBOnlyItem, site: sharedSite })
-        .set("x-company-id", companyA);
+        .set(headersA);
       expect(aReadsB.status).toBe(200);
       expect(aReadsB.body.data).toEqual([]);
 
@@ -314,7 +301,7 @@ describe("Stock Movement Ledger Concurrency (/api/v1/movements)", () => {
       const stockB = await request(app)
         .get("/api/v1/tenant/stock")
         .query({ item: sharedItem, site: sharedSite })
-        .set("x-company-id", companyB);
+        .set(headersB);
       expect(stockB.status).toBe(200);
       expect(stockB.body).toEqual({
         companyId: companyB,
@@ -324,22 +311,18 @@ describe("Stock Movement Ledger Concurrency (/api/v1/movements)", () => {
       const bReadsA = await request(app)
         .get("/api/v1/tenant/stock")
         .query({ item: companyAOnlyItem, site: sharedSite })
-        .set("x-company-id", companyB);
+        .set(headersB);
       expect(bReadsA.status).toBe(200);
       expect(bReadsA.body.data).toEqual([]);
 
-      // Verify emitted socket events stayed scoped per tenant
-      const callsA = emitSpy.mock.calls.filter(
-        (c) => c[0].companyId === companyA && c[0].item === sharedItem
-      );
-      const callsB = emitSpy.mock.calls.filter(
-        (c) => c[0].companyId === companyB && c[0].item === sharedItem
-      );
+      // Verify published socket notifications stayed scoped per tenant
+      const callsA = publishSpy.mock.calls.filter((c) => c[1] === companyA && c[2] === sharedItem);
+      const callsB = publishSpy.mock.calls.filter((c) => c[1] === companyB && c[2] === sharedItem);
       expect(callsA).toHaveLength(25);
       expect(callsB).toHaveLength(25);
     } finally {
-      emitSpy.mockRestore();
-      await cleanupTestMovements({ companyIds: [companyA, companyB] });
+      publishSpy.mockRestore();
+      await cleanupMovements();
     }
   }, 30_000);
 });

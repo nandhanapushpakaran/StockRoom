@@ -1,6 +1,7 @@
-import { Request, Response, Router } from "express";
+﻿import { Request, Response, Router } from "express";
 import { prisma } from "../../lib/prisma";
-import { emitStockUpdated } from "../../lib/socket";
+import { TenantRequest } from "../../middleware/tenant";
+import { safePublishStockUpdated } from "../../socket";
 
 const movementsRouter = Router();
 
@@ -11,9 +12,9 @@ function methodNotAllowed(_req: Request, res: Response) {
   });
 }
 
-movementsRouter.post("/", async (req: Request, res: Response, next) => {
+movementsRouter.post("/", async (req: TenantRequest, res: Response, next) => {
   try {
-    const { item, site, quantity, actor } = req.body ?? {};
+    const { item, site, quantity } = req.body ?? {};
 
     if (typeof item !== "string" || item.trim() === "") {
       return res.status(400).json({ error: "item is required and must be a non-empty string" });
@@ -24,41 +25,22 @@ movementsRouter.post("/", async (req: Request, res: Response, next) => {
     if (typeof quantity !== "number" || !Number.isInteger(quantity) || quantity === 0) {
       return res.status(400).json({ error: "quantity must be a non-zero integer" });
     }
-    if (typeof actor !== "string" || actor.trim() === "") {
-      return res.status(400).json({ error: "actor is required and must be a non-empty string" });
-    }
-
-    const { movement, newStock } = await prisma.$transaction(async (tx) => {
-      const created = await tx.movement.create({
-        data: {
-          item: item.trim(),
-          site: site.trim(),
-          quantity,
-          actor: actor.trim(),
-        },
-      });
-
-      const aggregation = await tx.movement.aggregate({
-        where: {
-          companyId: created.companyId,
-          item: created.item,
-          site: created.site,
-        },
-        _sum: { quantity: true },
-      });
-
-      return {
-        movement: created,
-        newStock: aggregation._sum.quantity ?? 0,
-      };
-    }, { maxWait: 15_000, timeout: 15_000 });
-
-    emitStockUpdated({
-      companyId: movement.companyId,
-      item: movement.item,
-      site: movement.site,
-      newStock,
+    const movement = await prisma.movement.create({
+      data: {
+        companyId: req.tenant!.companyId,
+        item: item.trim(),
+        site: site.trim(),
+        quantity,
+        actor: req.tenant!.actor,
+      },
     });
+
+    await safePublishStockUpdated(
+      req.app,
+      req.tenant!.companyId,
+      movement.item,
+      movement.site,
+    );
 
     return res.status(201).json(movement);
   } catch (err) {
@@ -66,7 +48,7 @@ movementsRouter.post("/", async (req: Request, res: Response, next) => {
   }
 });
 
-movementsRouter.get("/stock", async (req: Request, res: Response, next) => {
+movementsRouter.get("/stock", async (req: TenantRequest, res: Response, next) => {
   try {
     const item = typeof req.query.item === "string" ? req.query.item.trim() : "";
     const site = typeof req.query.site === "string" ? req.query.site.trim() : "";
@@ -76,7 +58,7 @@ movementsRouter.get("/stock", async (req: Request, res: Response, next) => {
     }
 
     const aggregation = await prisma.movement.aggregate({
-      where: { item, site },
+      where: { companyId: req.tenant!.companyId, item, site },
       _sum: { quantity: true },
     });
 
@@ -90,13 +72,14 @@ movementsRouter.get("/stock", async (req: Request, res: Response, next) => {
   }
 });
 
-movementsRouter.get("/", async (req: Request, res: Response, next) => {
+movementsRouter.get("/", async (req: TenantRequest, res: Response, next) => {
   try {
     const item = typeof req.query.item === "string" ? req.query.item.trim() : undefined;
     const site = typeof req.query.site === "string" ? req.query.site.trim() : undefined;
 
     const movements = await prisma.movement.findMany({
       where: {
+        companyId: req.tenant!.companyId,
         ...(item ? { item } : {}),
         ...(site ? { site } : {}),
       },

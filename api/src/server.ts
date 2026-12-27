@@ -1,25 +1,13 @@
-import http from "node:http";
-import { Server } from "socket.io";
+import { createServer } from "node:http";
 import { createApp } from "./app";
-import { onSocketConnection, setIO, socketAuthMiddleware } from "./lib/socket";
+import { attachSocketIO } from "./socket";
 
 const PORT = Number(process.env.PORT) || 5000;
 const HOST = "0.0.0.0";
 
 const app = createApp();
-const server = http.createServer(app);
-
-export const io = new Server(server, {
-  cors: {
-    origin: process.env.CORS_ORIGIN || "*",
-    methods: ["GET", "POST"],
-  },
-});
-
-setIO(io);
-
-io.use(socketAuthMiddleware);
-io.on("connection", onSocketConnection);
+const server = createServer(app);
+const io = attachSocketIO(server, app);
 
 server.listen(PORT, HOST, () => {
   console.log(`StockRoom API listening on http://${HOST}:${PORT}`);
@@ -27,13 +15,7 @@ server.listen(PORT, HOST, () => {
 
 const shutdown = (signal: string) => {
   console.log(`${signal} received, shutting down`);
-  io.close(() => {
-    if (server.listening) {
-      server.close(() => process.exit(0));
-    } else {
-      process.exit(0);
-    }
-  });
+  io.close(() => process.exit(0));
 };
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
