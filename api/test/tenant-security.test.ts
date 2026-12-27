@@ -167,6 +167,9 @@ describe("tenant authentication and membership authorization", () => {
 
   it("uses the authenticated user for hold and transfer audit actors", async () => {
     const headers = await selectedCompanyHeaders(userId, companyA, { "x-actor": "header-spoof" });
+    vi.spyOn(prisma, "$transaction").mockImplementation((async (fn: (tx: typeof prisma) => unknown) => {
+      return fn(prisma);
+    }) as never);
     vi.spyOn(prisma.movement, "aggregate").mockResolvedValue({ _sum: { quantity: 10 } } as never);
     vi.spyOn(prisma.hold, "create").mockImplementation((async ({ data }) => ({
       id: "created-hold",

@@ -58,6 +58,10 @@ let headersB: Record<string, string>;
 let authMocks: ReturnType<typeof installAuthLookupMocks> | undefined;
 
 if (!hasDatabase) {
+  vi.spyOn(prisma, "$transaction").mockImplementation((async (fn: (tx: typeof prisma) => unknown) => {
+    return fn(prisma);
+  }) as never);
+
   vi.spyOn(prisma.item, "findUnique").mockImplementation((async ({ where }: any) => {
     const key = where?.companyId_skuCode;
     if (!key) return null;
@@ -199,7 +203,7 @@ beforeAll(async () => {
   headersB = await tenantHeaders(userB, companyB);
 });
 
-describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", () => {
+describe("Week 3: Multi-Tenant Company Isolation & Kashvi BRD Rules", { timeout: 20000 }, () => {
   beforeEach(() => {
     if (!hasDatabase) {
       mockItems.length = 0;

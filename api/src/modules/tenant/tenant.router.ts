@@ -1,4 +1,4 @@
-﻿import { Router, Response } from "express";
+import { NextFunction, Router, Response } from "express";
 import { prisma } from "../../lib/prisma";
 import { TenantRequest } from "../../middleware/tenant";
 import { safePublishStockUpdated } from "../../socket";
@@ -63,29 +63,33 @@ tenantRouter.get("/items", async (req: TenantRequest, res: Response) => {
 });
 
 // --- COMPANY-SCOPED STOCK & MOVEMENTS ---
-tenantRouter.post("/stock/movements", async (req: TenantRequest, res: Response) => {
-  const companyId = req.tenant!.companyId;
-  const actor = req.tenant!.actor;
-  const { item, site, quantity, movementType, reference } = req.body ?? {};
+tenantRouter.post("/stock/movements", async (req: TenantRequest, res: Response, next: NextFunction) => {
+  try {
+    const companyId = req.tenant!.companyId;
+    const actor = req.tenant!.actor;
+    const { item, site, quantity, movementType, reference } = req.body ?? {};
 
-  if (!item || !site || typeof quantity !== "number" || quantity === 0) {
-    return res.status(400).json({ error: "item, site, and non-zero quantity are required" });
+    if (!item || !site || typeof quantity !== "number" || quantity === 0) {
+      return res.status(400).json({ error: "item, site, and non-zero quantity are required" });
+    }
+
+    const movement = await prisma.movement.create({
+      data: {
+        companyId,
+        item: String(item).trim(),
+        site: String(site).trim(),
+        quantity,
+        movementType: movementType ? String(movementType) : "ADJUSTMENT",
+        reference: reference ? String(reference) : null,
+        actor,
+      },
+    });
+
+    await safePublishStockUpdated(req.app, companyId, movement.item, movement.site);
+    return res.status(201).json(movement);
+  } catch (err) {
+    return next(err);
   }
-
-  const movement = await prisma.movement.create({
-    data: {
-      companyId,
-      item: String(item).trim(),
-      site: String(site).trim(),
-      quantity,
-      movementType: movementType ? String(movementType) : "ADJUSTMENT",
-      reference: reference ? String(reference) : null,
-      actor,
-    },
-  });
-
-  await safePublishStockUpdated(req.app, companyId, movement.item, movement.site);
-  return res.status(201).json(movement);
 });
 
 tenantRouter.get("/stock", async (req: TenantRequest, res: Response) => {
@@ -116,170 +120,215 @@ tenantRouter.get("/stock", async (req: TenantRequest, res: Response) => {
 });
 
 // --- BRD RULE 1: CUSTOMER & TAILOR HOLDS ---
-tenantRouter.post("/holds", async (req: TenantRequest, res: Response) => {
-  const companyId = req.tenant!.companyId;
-  const actor = req.tenant!.actor;
-  const { item, site, holdType, quantity, reference } = req.body ?? {};
+tenantRouter.post("/holds", async (req: TenantRequest, res: Response, next: NextFunction) => {
+  try {
+    const companyId = req.tenant!.companyId;
+    const actor = req.tenant!.actor;
+    const { item, site, holdType, quantity, reference } = req.body ?? {};
 
-  if (!item || !site || !["CUSTOMER", "TAILOR"].includes(holdType) || typeof quantity !== "number" || quantity <= 0) {
-    return res.status(400).json({ error: "Valid item, site, holdType (CUSTOMER|TAILOR), and positive quantity required" });
+    if (!item || !site || !["CUSTOMER", "TAILOR"].includes(holdType) || typeof quantity !== "number" || quantity <= 0) {
+      return res.status(400).json({ error: "Valid item, site, holdType (CUSTOMER|TAILOR), and positive quantity required" });
+    }
+
+    const itemKey = String(item);
+    const siteKey = String(site);
+    const refCode = reference ? String(reference) : `HOLD-${Date.now()}`;
+
+    const result = await prisma.$transaction(async (tx) => {
+      // Verify available stock in this company & site before placing hold
+      const agg = await tx.movement.aggregate({
+        where: { companyId, item: itemKey, site: siteKey },
+        _sum: { quantity: true },
+      });
+      const available = agg._sum.quantity ?? 0;
+
+      if (available < quantity) {
+        return { error: `Insufficient available stock (${available}) for hold of ${quantity}` as const };
+      }
+
+      const hold = await tx.hold.create({
+        data: {
+          companyId,
+          item: itemKey,
+          site: siteKey,
+          holdType,
+          quantity,
+          status: "ACTIVE",
+          reference: refCode,
+          actor,
+        },
+      });
+
+      const movement = await tx.movement.create({
+        data: {
+          companyId,
+          item: itemKey,
+          site: siteKey,
+          quantity: -quantity,
+          movementType: "HOLD_PLACED",
+          reference: refCode,
+          actor,
+        },
+      });
+
+      return { hold, movement };
+    }, { maxWait: 15_000, timeout: 15_000 });
+
+    if ("error" in result) {
+      return res.status(400).json({ error: result.error });
+    }
+
+    await safePublishStockUpdated(req.app, companyId, result.movement.item, result.movement.site);
+    return res.status(201).json(result.hold);
+  } catch (err) {
+    return next(err);
   }
-
-  // Verify available stock in this company & site before placing hold
-  const agg = await prisma.movement.aggregate({
-    where: { companyId, item: String(item), site: String(site) },
-    _sum: { quantity: true },
-  });
-  const available = agg._sum.quantity ?? 0;
-
-  if (available < quantity) {
-    return res.status(400).json({ error: `Insufficient available stock (${available}) for hold of ${quantity}` });
-  }
-
-  const refCode = reference ? String(reference) : `HOLD-${Date.now()}`;
-
-  const hold = await prisma.hold.create({
-    data: {
-      companyId,
-      item: String(item),
-      site: String(site),
-      holdType,
-      quantity,
-      status: "ACTIVE",
-      reference: refCode,
-      actor,
-    },
-  });
-
-  const movement = await prisma.movement.create({
-    data: {
-      companyId,
-      item: String(item),
-      site: String(site),
-      quantity: -quantity,
-      movementType: "HOLD_PLACED",
-      reference: refCode,
-      actor,
-    },
-  });
-
-  await safePublishStockUpdated(req.app, companyId, movement.item, movement.site);
-  return res.status(201).json(hold);
 });
 
-tenantRouter.post("/holds/:id/resolve", async (req: TenantRequest, res: Response) => {
-  const companyId = req.tenant!.companyId;
-  const actor = req.tenant!.actor;
-  const { id } = req.params;
-  const action = req.body?.action === "COMPLETED" ? "COMPLETED" : "RELEASED";
+tenantRouter.post("/holds/:id/resolve", async (req: TenantRequest, res: Response, next: NextFunction) => {
+  try {
+    const companyId = req.tenant!.companyId;
+    const actor = req.tenant!.actor;
+    const { id } = req.params;
+    const action = req.body?.action === "COMPLETED" ? "COMPLETED" : "RELEASED";
 
-  const hold = await prisma.hold.findFirst({
-    where: { id, companyId },
-  });
-
-  if (!hold) {
-    return res.status(404).json({ error: "Hold not found for this company" });
-  }
-  if (hold.status !== "ACTIVE") {
-    return res.status(400).json({ error: "Hold is already resolved" });
-  }
-
-  const updated = await prisma.hold.update({
-    where: { id: hold.id, companyId },
-    data: { status: action, resolvedAt: new Date() },
-  });
-
-  // If RELEASED back to floor, restore available quantity via append-only movement
-  if (action === "RELEASED") {
-    const movement = await prisma.movement.create({
-      data: {
-        companyId,
-        item: hold.item,
-        site: hold.site,
-        quantity: hold.quantity,
-        movementType: "HOLD_RELEASED",
-        reference: hold.reference,
-        actor,
-      },
+    const hold = await prisma.hold.findFirst({
+      where: { id, companyId },
     });
-    await safePublishStockUpdated(req.app, companyId, movement.item, movement.site);
-  }
 
-  return res.status(200).json(updated);
+    if (!hold) {
+      return res.status(404).json({ error: "Hold not found for this company" });
+    }
+    if (hold.status !== "ACTIVE") {
+      return res.status(400).json({ error: "Hold is already resolved" });
+    }
+
+    const { updated, restoredMovement } = await prisma.$transaction(async (tx) => {
+      const resolvedHold = await tx.hold.update({
+        where: { id: hold.id, companyId },
+        data: { status: action, resolvedAt: new Date() },
+      });
+
+      // If RELEASED back to floor, restore available quantity via append-only movement
+      if (action === "RELEASED") {
+        const movement = await tx.movement.create({
+          data: {
+            companyId,
+            item: hold.item,
+            site: hold.site,
+            quantity: hold.quantity,
+            movementType: "HOLD_RELEASED",
+            reference: hold.reference,
+            actor,
+          },
+        });
+        return { updated: resolvedHold, restoredMovement: movement };
+      }
+
+      return { updated: resolvedHold, restoredMovement: null };
+    }, { maxWait: 15_000, timeout: 15_000 });
+
+    if (restoredMovement) {
+      await safePublishStockUpdated(req.app, companyId, restoredMovement.item, restoredMovement.site);
+    }
+
+    return res.status(200).json(updated);
+  } catch (err) {
+    return next(err);
+  }
 });
 
 // --- BRD RULE 2: FIXED SIZE-RATIO SETS UNPACK ---
-tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response) => {
-  const companyId = req.tenant!.companyId;
-  const actor = req.tenant!.actor;
-  const { setSkuCode, site, setsToUnpack } = req.body ?? {};
+tenantRouter.post("/sets/unpack", async (req: TenantRequest, res: Response, next: NextFunction) => {
+  try {
+    const companyId = req.tenant!.companyId;
+    const actor = req.tenant!.actor;
+    const { setSkuCode, site, setsToUnpack } = req.body ?? {};
 
-  if (!setSkuCode || !site || typeof setsToUnpack !== "number" || setsToUnpack <= 0) {
-    return res.status(400).json({ error: "setSkuCode, site, and positive setsToUnpack are required" });
-  }
+    if (!setSkuCode || !site || typeof setsToUnpack !== "number" || setsToUnpack <= 0) {
+      return res.status(400).json({ error: "setSkuCode, site, and positive setsToUnpack are required" });
+    }
 
-  const setItem = await prisma.item.findUnique({
-    where: { companyId_skuCode: { companyId, skuCode: String(setSkuCode) } },
-  });
-
-  if (!setItem || !setItem.isSet || !setItem.setRatio) {
-    return res.status(404).json({ error: "Set SKU not found for this company" });
-  }
-
-  const agg = await prisma.movement.aggregate({
-    where: { companyId, item: setItem.skuCode, site: String(site) },
-    _sum: { quantity: true },
-  });
-  const setStock = agg._sum.quantity ?? 0;
-
-  if (setStock < setsToUnpack) {
-    return res.status(400).json({ error: `Insufficient set stock (${setStock}) to unpack ${setsToUnpack} sets` });
-  }
-
-  const ratio = setItem.setRatio as Record<string, number>;
-  const unpackRef = `UNPACK-${Date.now()}`;
-
-  // Deduct intact sets
-  const setMovement = await prisma.movement.create({
-    data: {
-      companyId,
-      item: setItem.skuCode,
-      site: String(site),
-      quantity: -setsToUnpack,
-      movementType: "SET_UNPACK",
-      reference: unpackRef,
-      actor,
-    },
-  });
-  await safePublishStockUpdated(req.app, companyId, setMovement.item, setMovement.site);
-
-  // Credit individual size SKUs (<styleCode>-<colour>-<size>)
-  const unpackedSizes: Array<{ skuCode: string; quantityAdded: number }> = [];
-  for (const [size, qtyPerSet] of Object.entries(ratio)) {
-    const childSku = `${setItem.styleCode}-${setItem.colour}-${size}`;
-    const totalQty = qtyPerSet * setsToUnpack;
-
-    const sizeMovement = await prisma.movement.create({
-      data: {
-        companyId,
-        item: childSku,
-        site: String(site),
-        quantity: totalQty,
-        movementType: "SET_UNPACK",
-        reference: unpackRef,
-        actor,
-      },
+    const setItem = await prisma.item.findUnique({
+      where: { companyId_skuCode: { companyId, skuCode: String(setSkuCode) } },
     });
-    await safePublishStockUpdated(req.app, companyId, sizeMovement.item, sizeMovement.site);
-    unpackedSizes.push({ skuCode: childSku, quantityAdded: totalQty });
-  }
 
-  return res.status(200).json({
-    reference: unpackRef,
-    setSkuCode: setItem.skuCode,
-    setsUnpacked: setsToUnpack,
-    unpackedSizes,
-  });
+    if (!setItem || !setItem.isSet || !setItem.setRatio) {
+      return res.status(404).json({ error: "Set SKU not found for this company" });
+    }
+
+    const siteKey = String(site);
+    const ratio = setItem.setRatio as Record<string, number>;
+    const unpackRef = `UNPACK-${Date.now()}`;
+
+    const result = await prisma.$transaction(async (tx) => {
+      const agg = await tx.movement.aggregate({
+        where: { companyId, item: setItem.skuCode, site: siteKey },
+        _sum: { quantity: true },
+      });
+      const setStock = agg._sum.quantity ?? 0;
+
+      if (setStock < setsToUnpack) {
+        return { error: `Insufficient set stock (${setStock}) to unpack ${setsToUnpack} sets` as const };
+      }
+
+      const movementsToPublish: Array<{ item: string; site: string }> = [];
+
+      // Deduct intact sets
+      const setMovement = await tx.movement.create({
+        data: {
+          companyId,
+          item: setItem.skuCode,
+          site: siteKey,
+          quantity: -setsToUnpack,
+          movementType: "SET_UNPACK",
+          reference: unpackRef,
+          actor,
+        },
+      });
+      movementsToPublish.push({ item: setMovement.item, site: setMovement.site });
+
+      // Credit individual size SKUs (<styleCode>-<colour>-<size>)
+      const unpackedSizes: Array<{ skuCode: string; quantityAdded: number }> = [];
+      for (const [size, qtyPerSet] of Object.entries(ratio)) {
+        const childSku = `${setItem.styleCode}-${setItem.colour}-${size}`;
+        const totalQty = qtyPerSet * setsToUnpack;
+
+        const sizeMovement = await tx.movement.create({
+          data: {
+            companyId,
+            item: childSku,
+            site: siteKey,
+            quantity: totalQty,
+            movementType: "SET_UNPACK",
+            reference: unpackRef,
+            actor,
+          },
+        });
+        movementsToPublish.push({ item: sizeMovement.item, site: sizeMovement.site });
+        unpackedSizes.push({ skuCode: childSku, quantityAdded: totalQty });
+      }
+
+      return { unpackedSizes, movementsToPublish };
+    }, { maxWait: 15_000, timeout: 15_000 });
+
+    if ("error" in result) {
+      return res.status(400).json({ error: result.error });
+    }
+
+    for (const published of result.movementsToPublish) {
+      await safePublishStockUpdated(req.app, companyId, published.item, published.site);
+    }
+
+    return res.status(200).json({
+      reference: unpackRef,
+      setSkuCode: setItem.skuCode,
+      setsUnpacked: setsToUnpack,
+      unpackedSizes: result.unpackedSizes,
+    });
+  } catch (err) {
+    return next(err);
+  }
 });
 
 tenantRouter.use("/members", membersRouter);
