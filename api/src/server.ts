@@ -1,7 +1,7 @@
 import http from "node:http";
 import { Server } from "socket.io";
 import { createApp } from "./app";
-import { setIO } from "./lib/socket";
+import { onSocketConnection, setIO, socketAuthMiddleware } from "./lib/socket";
 
 const PORT = Number(process.env.PORT) || 5000;
 const HOST = "0.0.0.0";
@@ -18,13 +18,8 @@ export const io = new Server(server, {
 
 setIO(io);
 
-io.on("connection", (socket) => {
-  console.log(`Socket connected: ${socket.id}`);
-
-  socket.on("disconnect", (reason) => {
-    console.log(`Socket disconnected: ${socket.id} (${reason})`);
-  });
-});
+io.use(socketAuthMiddleware);
+io.on("connection", onSocketConnection);
 
 server.listen(PORT, HOST, () => {
   console.log(`StockRoom API listening on http://${HOST}:${PORT}`);
